@@ -167,6 +167,8 @@ dns:
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter:
     # 只放必须拿到真实地址的域名；某个程序在 TUN 下出问题时，再把它的域名加到这里。
+    # 注意：若把企业/校园网纯内网的非 .cn 域名（如 +.internal.example.org）加进此处，因下方开启了嗅探（override-destination: true），
+    # 内网 IP 会被还原回域名并跳过 no-resolve 局域网网段规则；请同步在 rules 中加一条 DOMAIN-SUFFIX,internal.example.org,DIRECT（并按需在 nameserver-policy 指定内网 DNS）。
     # 局域网和保留域名：这些名字本来就不该出局域网
     - '*.lan'
     - '*.local'

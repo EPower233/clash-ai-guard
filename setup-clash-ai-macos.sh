@@ -197,18 +197,26 @@ set_tun_list() {
 # ───────────── 订阅与节点 ─────────────
 # 订阅列表：Clash Verge 的 profiles.yaml 里的条目（SUB_* 是同下标的几个数组）
 read_subscriptions() {
-    SUB_UID=() SUB_TYPE=() SUB_NAME=() SUB_FILE=()
-    local l i=-1 re_uid='^- uid:[[:space:]]*([^[:space:]]+)' re_key='^  (type|name|file):[[:space:]]*(.*)$'
+    SUB_UID=() SUB_TYPE=() SUB_NAME=() SUB_FILE=() SUB_UPDATED=() SUB_OPTS=()
+    local l i=-1 ov
+    local re_uid='^- uid:[[:space:]]*([^[:space:]]+)'
+    local re_key='^  (type|name|file|updated):[[:space:]]*(.*)$'
+    local re_opt='^    (merge|script|rules|proxies|groups):[[:space:]]*([^[:space:]]+)'
     while IFS= read -r l || [[ -n $l ]]; do
         l=${l%$'\r'}
         if [[ $l =~ $re_uid ]]; then
-            i=$(( i + 1 )); SUB_UID[i]=${BASH_REMATCH[1]} SUB_TYPE[i]='' SUB_NAME[i]='' SUB_FILE[i]=''
+            i=$(( i + 1 ))
+            SUB_UID[i]=${BASH_REMATCH[1]} SUB_TYPE[i]='' SUB_NAME[i]='' SUB_FILE[i]='' SUB_UPDATED[i]='' SUB_OPTS[i]=''
         elif (( i >= 0 )) && [[ $l =~ $re_key ]]; then
             case ${BASH_REMATCH[1]} in
                 type) SUB_TYPE[i]=$(unquote "${BASH_REMATCH[2]}") ;;
                 name) SUB_NAME[i]=$(unquote "${BASH_REMATCH[2]}") ;;
                 file) SUB_FILE[i]=$(unquote "${BASH_REMATCH[2]}") ;;
+                updated) SUB_UPDATED[i]=$(unquote "${BASH_REMATCH[2]}") ;;
             esac
+        elif (( i >= 0 )) && [[ $l =~ $re_opt ]]; then
+            ov=$(unquote "${BASH_REMATCH[2]}")
+            [[ -n $ov && $ov != null ]] && SUB_OPTS[i]="${SUB_OPTS[i]}${SUB_OPTS[i]:+ }${ov}"
         fi
     done < "$VERGE_DIR/profiles.yaml"
 }
@@ -358,23 +366,27 @@ mark() {
 check_chromium_browser() {
     local name=$1 state=$2 scheme=$3 res q d
     [[ -f $state ]] || return 0
+    # 文件路径作为参数传入解释器内部打开（而非 shell < 重定向），避免 macOS TCC 拦截无完全磁盘访问权限的终端时在 stderr 打出 Operation not permitted
     if perl -MJSON::PP -e 1 >/dev/null 2>&1; then
-        res=$(perl -MJSON::PP -0777 -e '
-            my $j = eval { decode_json(<STDIN>) } or exit 1;
+        res=$(perl -MJSON::PP -e '
+            open my $fh, "<", $ARGV[0] or exit 1;
+            local $/;
+            my $j = eval { decode_json(<$fh>) } or exit 1;
             my $labs = $j->{browser}{enabled_labs_experiments} || [];
             my $q = (grep { $_ eq "enable-quic\@2" } @$labs) ? "off" : "on";
             my $d = $j->{dns_over_https}{mode} // "automatic";
             print "$q $d\n";
-        ' < "$state" 2>/dev/null) || return 0
+        ' "$state" 2>/dev/null) || return 0
     elif [[ $OS_KIND != macos ]] && command -v python3 >/dev/null 2>&1; then
         res=$(python3 -c '
 import json, sys
-j = json.load(sys.stdin)
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    j = json.load(f)
 labs = (j.get("browser") or {}).get("enabled_labs_experiments") or []
 q = "off" if "enable-quic@2" in labs else "on"
 d = (j.get("dns_over_https") or {}).get("mode") or "automatic"
 print(q, d)
-' < "$state" 2>/dev/null) || return 0
+' "$state" 2>/dev/null) || return 0
     else
         return 0
     fi
@@ -395,8 +407,9 @@ check_gecko_browser() {
     (( ${#cands[@]} )) || return 0
     pfile=$(ls -1t "${cands[@]}" 2>/dev/null | head -1)
     [[ -n $pfile && -f $pfile ]] || return 0
+    grep -q '' "$pfile" 2>/dev/null || return 0
     extfile="${pfile%/prefs.js}/extension-settings.json"
-    ext_flat=$(tr -d '[:space:]' < "$extfile" 2>/dev/null || true)
+    ext_flat=$(cat "$extfile" 2>/dev/null | tr -d '[:space:]' || true)
     if grep -Eq '^user_pref\("network\.http\.http3\.enable",[[:space:]]*false\);' "$pfile" 2>/dev/null; then
         mark 通过 "${name} 已关 HTTP/3（QUIC）" 'network.http.http3.enable = false'
     else
@@ -445,14 +458,16 @@ read_dual_exit_merge() {
 }
 
 read_active_profile_state() {
-    CUR_UID='' CUR_NAME='' COMBINED_ACTIVE=0 SAFE_ACTIVE=0
+    CUR_UID='' CUR_NAME='' CUR_FILE='' CUR_IDX=-1 COMBINED_ACTIVE=0 SAFE_ACTIVE=0
     local i first
     CUR_UID=$(trim "$(sed -n 's/^current:[[:space:]]*//p' "$VERGE_DIR/profiles.yaml" 2>/dev/null | head -1)")
     [[ -n $CUR_UID ]] || return 0
     read_subscriptions
     for i in "${!SUB_UID[@]}"; do
         if [[ ${SUB_UID[i]} == "$CUR_UID" ]]; then
+            CUR_IDX=$i
             CUR_NAME=${SUB_NAME[i]:-$CUR_UID}
+            CUR_FILE=${SUB_FILE[i]}
             if [[ -n ${SUB_FILE[i]} && -f $VERGE_DIR/profiles/${SUB_FILE[i]} ]]; then
                 first=''; IFS= read -r first < "$VERGE_DIR/profiles/${SUB_FILE[i]}" || true
                 first=${first#$'\xef\xbb\xbf'}
@@ -462,6 +477,59 @@ read_active_profile_state() {
             break
         fi
     done
+}
+
+# 检查全局 Script.js、当前配置挂载的局部覆写（option.script / merge / proxies / groups / rules），以及组合配置引用的订阅是否长期未更新或有新节点未同步
+check_overrides_and_sub_freshness() {
+    local gs=$VERGE_DIR/profiles/Script.js js_flat ov_uid j ov_file y_rem ov_hits=''
+    if [[ -f $gs ]]; then
+        js_flat=$(grep -v '^[[:space:]]*//' "$gs" 2>/dev/null | tr -d '[:space:]')
+        if [[ -n $js_flat && $js_flat != 'functionmain(config,profileName){returnconfig;}' && $js_flat != 'functionmain(config){returnconfig;}' ]]; then
+            ov_hits='Script.js（全局脚本）'
+        fi
+    fi
+    if (( CUR_IDX >= 0 )) && [[ -n ${SUB_OPTS[CUR_IDX]:-} ]]; then
+        for ov_uid in ${SUB_OPTS[CUR_IDX]}; do
+            for j in "${!SUB_UID[@]}"; do
+                [[ ${SUB_UID[j]} == "$ov_uid" && -n ${SUB_FILE[j]} && -f $VERGE_DIR/profiles/${SUB_FILE[j]} ]] || continue
+                ov_file=$VERGE_DIR/profiles/${SUB_FILE[j]}
+                if [[ ${SUB_FILE[j]} == *.js ]]; then
+                    js_flat=$(grep -v '^[[:space:]]*//' "$ov_file" 2>/dev/null | tr -d '[:space:]')
+                    if [[ -n $js_flat && $js_flat != 'functionmain(config,profileName){returnconfig;}' && $js_flat != 'functionmain(config){returnconfig;}' ]]; then
+                        ov_hits="${ov_hits}${ov_hits:+、}${SUB_FILE[j]}"
+                    fi
+                elif [[ ${SUB_FILE[j]} == *.yaml ]]; then
+                    y_rem=$(grep -vE '^[[:space:]]*(#|$)|^(prepend|append|delete):[[:space:]]*\[\][[:space:]]*$' "$ov_file" 2>/dev/null || true)
+                    [[ -n $y_rem ]] && ov_hits="${ov_hits}${ov_hits:+、}${SUB_FILE[j]}"
+                fi
+            done
+        done
+    fi
+    [[ -n $ov_hits ]] && mark 提醒 '扩展脚本或局部覆写' "检测到 ${ov_hits} 含有自定义内容；若代理页残留死节点或规则异常，请右键配置检查扩展脚本/扩展配置"
+
+    if (( COMBINED_ACTIVE )) && [[ -n $CUR_FILE && -f $VERGE_DIR/profiles/$CUR_FILE ]]; then
+        local comb_path=$VERGE_DIR/profiles/$CUR_FILE src_f sname supd now_s days re_num='^[0-9]+$'
+        now_s=$(date +%s)
+        while IFS= read -r src_f; do
+            [[ -n $src_f ]] || continue
+            if [[ ! -f $VERGE_DIR/profiles/$src_f ]]; then
+                mark 提醒 '订阅源文件缺失' "找不到 ${src_f}（可能删除或重新导入过该订阅），下次换节点需完整重跑一次 ${SCRIPT_NAME}"
+                continue
+            fi
+            sname=$src_f supd=''
+            for j in "${!SUB_UID[@]}"; do
+                if [[ ${SUB_FILE[j]} == "$src_f" ]]; then
+                    sname=${SUB_NAME[j]:-$src_f}; supd=${SUB_UPDATED[j]}; break
+                fi
+            done
+            if [[ $supd =~ $re_num ]] && (( supd > 0 && now_s - supd >= 1209600 )); then
+                days=$(( (now_s - supd) / 86400 ))
+                mark 提醒 '机场订阅长期未更新' "订阅「${sname}」已 ${days} 天未更新成功，请到订阅页点更新检查订阅链接是否失效（更新后运行 bash ${SCRIPT_NAME} --update-nodes 同步）"
+            elif [[ $VERGE_DIR/profiles/$src_f -nt $comb_path ]]; then
+                mark 提醒 '订阅有新节点未同步' "订阅「${sname}」更新过节点，运行 bash ${SCRIPT_NAME} --update-nodes 可将最新节点同步进组合配置"
+            fi
+        done < <(sed -n 's/^    # setup-clash-ai source-file:[[:space:]]*//p' "$comb_path" 2>/dev/null)
+    fi
 }
 
 check_active_groups() {
@@ -518,6 +586,7 @@ verify_common_configs_and_env() {
         [[ -n $ev_val ]] && env_px="${env_px}${env_px:+；}${ev}=${ev_val}"
     done
     [[ -n $env_px ]] && mark 提醒 '环境变量代理残留' "检测到 ${env_px}，纯 TUN 模式下可能导致命令行或客户端连不上旧端口"
+    check_overrides_and_sub_freshness
 }
 
 # ───────────── 共享配置片段与模板（由 build.sh 从 src/yaml/ 单一信源注入） ─────────────
@@ -616,6 +685,8 @@ SHARED_AI_EXCLUDE=${SHARED_AI_EXCLUDE%$'\n'}
 IFS= read -r -d '' SHARED_FAKE_IP_FILTER <<'YAML' || true
   fake-ip-filter:
     # 只放必须拿到真实地址的域名；某个程序在 TUN 下出问题时，再把它的域名加到这里。
+    # 注意：若把企业/校园网纯内网的非 .cn 域名（如 +.internal.example.org）加进此处，因下方开启了嗅探（override-destination: true），
+    # 内网 IP 会被还原回域名并跳过 no-resolve 局域网网段规则；请同步在 rules 中加一条 DOMAIN-SUFFIX,internal.example.org,DIRECT（并按需在 nameserver-policy 指定内网 DNS）。
     # 局域网和保留域名：这些名字本来就不该出局域网
     - '*.lan'
     - '*.local'

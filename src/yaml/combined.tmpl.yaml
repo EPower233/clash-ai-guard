@@ -9,7 +9,7 @@ profile:
 
 {{BUILD_COMBINED_PROVIDERS}}
 proxy-groups:
-  # AI 层：第一项是「拒绝」，没选过或选中的节点消失时直接断开，不会悄悄换出口。
+{{MANUAL_CHAIN_GROUP}}  # AI 层：第一项是「拒绝」，没选过或选中的节点消失时直接断开，不会悄悄换出口。
   # 只列支持 AI 的地区的节点；机场注明了哪些节点能用 AI 时，按机场的说明改 filter。
   - name: AI
     type: select

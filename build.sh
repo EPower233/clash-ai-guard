@@ -47,7 +47,14 @@ build_all() {
     read_clean safe_tmpl "$ROOT_DIR/src/yaml/safe-direct.tmpl.yaml"
 
     # 1. 生成 Combined-Profile.template.yaml（手动配置模板）
-    local manual_comb_hdr manual_comb_prov comb_manual
+    local manual_comb_hdr manual_comb_prov manual_chain_grp comb_manual
+    IFS= read -r -d '' manual_chain_grp <<'EOF' || true
+  # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，首项 REJECT 防漏
+  # - name: 链式前置
+  #   type: select
+  #   proxies: [REJECT]
+  #   use: [订阅A, 订阅B]
+EOF
     IFS= read -r -d '' manual_comb_hdr <<'EOF' || true
 # 组合配置模板：订阅只当节点来源；三层 DNS / AI / 其他 各选各的节点。
 # 端口和 TUN 由 Clash Verge 的基础设置提供，这里不写。尖括号 <…> 是要替换的地方。
@@ -56,6 +63,28 @@ EOF
     manual_comb_hdr=${manual_comb_hdr%$'\n'}
 
     IFS= read -r -d '' manual_comb_prov <<'EOF' || true
+# （可选进阶）自建 VPS / 独享静态住宅落地 + 链式代理（dialer-proxy）：
+# 自建或静态住宅节点直连回国晚高峰易卡顿（如卡 assets-proxy.anthropic.com）时，可挂 dialer-proxy 借机场节点中转，目标网站看到的最终出口仍是这台独享落地 IP。
+# 用法：取消下方 proxies 段与 proxy-groups 中「链式前置」的注释，把「自建落地」放进 AI 组的 proxies（或单独建一个 Claude: [自建落地, REJECT] 组并把 anthropic 相关规则指向它）。
+# 日后运行脚本加 -UpdateNodes / --update-nodes 原地刷新机场订阅节点时，不会覆盖你自己加的 proxies、链式前置组与自定义分流组。
+# proxies:
+#   - name: 自建落地
+#     type: vmess
+#     server: 203.0.113.10
+#     port: 443
+#     uuid: 00000000-0000-0000-0000-000000000000
+#     alterId: 0
+#     cipher: auto
+#     udp: true
+#     tls: true
+#     servername: node.example.com
+#     network: ws
+#     ws-opts:
+#       path: /
+#       headers:
+#         Host: node.example.com
+#     dialer-proxy: 链式前置
+
 # 每个订阅一段：名字自己起（会成为节点名前缀），把订阅文件 proxies: 下面的节点列表缩进后粘贴到 payload: 下。
 # 只有一个订阅就删掉「订阅B」这段，并把下面所有 use 里的「订阅B」去掉；订阅更多就照样往下加。
 proxy-providers:
@@ -79,6 +108,7 @@ EOF
 
     replace_tok "$combined_tmpl" '{{BUILD_COMBINED_HEADER}}' "$manual_comb_hdr"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{BUILD_COMBINED_PROVIDERS}}' "$manual_comb_prov"; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{MANUAL_CHAIN_GROUP}}' "$manual_chain_grp"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{USE}}' '[订阅A, 订阅B]'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AI_FILTER}}' "'新加坡|狮城|台湾|日本|韩国|美国|加拿大|英国|德国|法国|荷兰|澳大利亚|Singapore|Taiwan|Japan|Korea|United States|USA|Canada|United Kingdom|Germany|France|Netherlands|Australia'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AI_EXCLUDE}}' "'香港|澳门|中国|俄罗斯|伊朗|朝鲜|Hong Kong|HongKong|Macau|China|Russia'"; comb_manual=$REPLY_STR
@@ -124,6 +154,7 @@ EOF
         hdr="# 组合配置（由 ${gen_name} 生成）：订阅只当节点来源；三层 DNS / AI / 其他 各选各的节点。"$'\n'"# 端口和 TUN 由 Clash Verge 的基础设置提供，这里不写。"
         replace_tok "$combined_tmpl" '{{BUILD_COMBINED_HEADER}}' "$hdr"; SCRIPT_COMB=$REPLY_STR
         replace_tok "$SCRIPT_COMB" '{{BUILD_COMBINED_PROVIDERS}}' $'{{SPLIT_PROXIES}}proxy-providers:\n{{PROVIDERS}}'; SCRIPT_COMB=$REPLY_STR
+        replace_tok "$SCRIPT_COMB" '{{MANUAL_CHAIN_GROUP}}' ''; SCRIPT_COMB=$REPLY_STR
 
         s_hdr="# 安全直连（由 ${gen_name} 生成）：不使用代理节点（例如离开校园网、热点关闭或不想耗代理流量时用），必须保持「规则」模式并开着 TUN。"$'\n'"# 高风控服务（AI 本体、海外 KYC、Google 全系、Copilot 接口）在 DNS 与连接两层直接 REJECT；普通必应搜索与验证码/Apple ID 正常直连。"$'\n'"# 注意：不要切到 Clash Verge 首页的「直连（Direct）」模式——Mihomo 的 Direct 模式会跳过所有规则，拦不住任何请求。"
         replace_tok "$safe_tmpl" '{{BUILD_SAFE_HEADER}}' "$s_hdr"; SCRIPT_SAFE=$REPLY_STR

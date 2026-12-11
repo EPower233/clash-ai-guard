@@ -9,6 +9,28 @@ profile:
   store-selected: true
   store-fake-ip: true
 
+# （可选进阶）自建 VPS / 独享静态住宅落地 + 链式代理（dialer-proxy）：
+# 自建或静态住宅节点直连回国晚高峰易卡顿（如卡 assets-proxy.anthropic.com）时，可挂 dialer-proxy 借机场节点中转，目标网站看到的最终出口仍是这台独享落地 IP。
+# 用法：取消下方 proxies 段与 proxy-groups 中「链式前置」的注释，把「自建落地」放进 AI 组的 proxies（或单独建一个 Claude: [自建落地, REJECT] 组并把 anthropic 相关规则指向它）。
+# 日后运行脚本加 -UpdateNodes / --update-nodes 原地刷新机场订阅节点时，不会覆盖你自己加的 proxies、链式前置组与自定义分流组。
+# proxies:
+#   - name: 自建落地
+#     type: vmess
+#     server: 203.0.113.10
+#     port: 443
+#     uuid: 00000000-0000-0000-0000-000000000000
+#     alterId: 0
+#     cipher: auto
+#     udp: true
+#     tls: true
+#     servername: node.example.com
+#     network: ws
+#     ws-opts:
+#       path: /
+#       headers:
+#         Host: node.example.com
+#     dialer-proxy: 链式前置
+
 # 每个订阅一段：名字自己起（会成为节点名前缀），把订阅文件 proxies: 下面的节点列表缩进后粘贴到 payload: 下。
 # 只有一个订阅就删掉「订阅B」这段，并把下面所有 use 里的「订阅B」去掉；订阅更多就照样往下加。
 proxy-providers:
@@ -30,6 +52,11 @@ proxy-providers:
       # - { name: 示例节点, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: xxx }
 
 proxy-groups:
+  # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，首项 REJECT 防漏
+  # - name: 链式前置
+  #   type: select
+  #   proxies: [REJECT]
+  #   use: [订阅A, 订阅B]
   # AI 层：第一项是「拒绝」，没选过或选中的节点消失时直接断开，不会悄悄换出口。
   # 只列支持 AI 的地区的节点；机场注明了哪些节点能用 AI 时，按机场的说明改 filter。
   - name: AI
@@ -287,6 +314,8 @@ dns:
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter:
     # 只放必须拿到真实地址的域名；某个程序在 TUN 下出问题时，再把它的域名加到这里。
+    # 注意：若把企业/校园网纯内网的非 .cn 域名（如 +.internal.example.org）加进此处，因下方开启了嗅探（override-destination: true），
+    # 内网 IP 会被还原回域名并跳过 no-resolve 局域网网段规则；请同步在 rules 中加一条 DOMAIN-SUFFIX,internal.example.org,DIRECT（并按需在 nameserver-policy 指定内网 DNS）。
     # 局域网和保留域名：这些名字本来就不该出局域网
     - '*.lan'
     - '*.local'
