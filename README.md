@@ -105,7 +105,7 @@ flowchart LR
 - 时区用 systemsetup 设置，并关掉「根据位置自动设置时区」，不然系统会按所在地把时区改回去；对时服务器改成 ntp.aliyun.com，并开启自动对时；用 networksetup 关掉物理网卡对应网络服务的 IPv6（恢复用 `sudo networksetup -setv6automatic '网络服务名'`）。和现在一样的设置不会去改，都一样时不要管理员密码。
 - TUN 栈设为 `mixed`（TCP 走系统栈、UDP 走 gVisor），比纯 `gvisor` 更少出现 macOS 下的高延迟、休眠后断流或 UDP 自环；单出口下私有域名 DNS 在 `system` 后追加了国内加密 DNS 兜底，避开 macOS TUN 接管系统 DNS 后 `system` 解析器空列表报错。
 - 双出口：macOS 没有跃点数，改的是「网络服务顺序」（默认出口排第一，Clash 出口排最后）。
-- `--verify` 会额外检查：当前启用的配置与运行模式、DNS 覆写与系统/环境变量代理残留、系统时钟误差、各组选的节点、系统 DNS（`dscacheutil`）有没有被 Clash 接管、IPv6 默认路由与 IPv6 DNS 残留、TUN 栈与 `tcp://any:53`、Chrome / Edge / Brave / Firefox / Zen Browser 的 QUIC、DoH 和 WebRTC 设置、以及「根据位置自动设置时区」有没有关（Windows / Linux 的 `-Verify` / `--verify` 同样会检查上述通用项与对应浏览器）。
+- `--verify` 会额外检查：当前启用的配置与运行模式、DNS 覆写与系统/环境变量代理残留、全局扩展脚本与当前配置挂载的局部覆写残留、机场订阅是否长期未更新（链接失效预警）或有新节点未同步、系统时钟误差、各组选的节点、系统 DNS（`dscacheutil`）有没有被 Clash 接管、IPv6 默认路由与 IPv6 DNS 残留、TUN 栈与 `tcp://any:53`、Chrome / Edge / Brave / Firefox / Zen Browser 的 QUIC、DoH 和 WebRTC 设置、以及「根据位置自动设置时区」有没有关（Windows / Linux 的 `-Verify` / `--verify` 同样会检查上述通用项与对应浏览器）。
 - macOS 版在 macOS 27 + Clash Verge Rev（服务模式）上实测过；双出口仍建议配完后跑一次 `--verify` 确认。
 
 **Linux**：
@@ -177,6 +177,23 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
 - **关掉浏览器定位权限（macOS 必看）**：在网页弹窗里拒绝位置请求；**macOS 还要到「系统设置 → 隐私与安全性 → 定位服务」关掉对应浏览器的权限**，否则系统会扫描周边 Wi-Fi 的 BSSID，Google 无需 IP 也能精准定位到所在城市。
 - **关掉浏览器自带 VPN / 代理扩展**：否则出口不再受 Clash 控制。Safari 需关闭 iCloud 专用代理和「隐藏 IP 地址」；由于 Safari 默认开启 HTTP/3 且缺少细粒度开关，访问 AI / Google 更推荐按上表配好的 Chrome / Edge / Zen / Firefox。
 
+#### 4. 高风控 AI 账号防旧号关联与封杀 Google 静默自动跳转
+
+1. **用独立浏览器配置文件物理隔离高风控账号（防 `anthropic-device-id` 连坐）**：
+   - Claude 等平台会在浏览器写入长达 10 个月的安全风控 Cookie（如 `anthropic-device-id`）及 `localStorage` / `IndexedDB` 持久标识。曾有账号被封禁的浏览器环境，只清普通缓存或只换干净 IP 就注册/登录新号，极易直接触发自动规避封禁（Ban Evasion）秒封。
+   - **做法**：给高风控 AI 单独建一个空白浏览器配置文件（Firefox / Zen 地址栏输入 `about:profiles` →「创建新配置文件」并在新浏览器实例中启动；Chrome / Edge 点右上角头像添加新个人资料），新环境里绝不登录曾被封禁的旧账号。
+2. **掐死第三方网页的 Google One Tap「0 点击静默自动登录」**：
+   - 若主力浏览器登录着以前授权过某 AI 网站的旧 Google 账号，打开该网站登录页时，内嵌的 `accounts.google.com/gsi/` 脚本甚至不需要你点击确认就会**自动静默完成 OAuth 跳转**，瞬间把旧封禁号怼上你刚配好的干净 IP。
+   - **根治方法**：
+     - 打开 Google 账号后台 `https://myaccount.google.com/connections`，点进对应第三方应用选择**删除所有连接**（撤销免确认授权），再点右上角齿轮关掉 **「Google 账号登录提示」**；
+     - 若装有 **AdGuard** 或 **uBlock Origin**（注意：同一浏览器内只装其中一个即可，勿同时开启两个去广告扩展以免脚本注入冲突），在自定义过滤规则（User rules / My filters）加一行：
+
+       ```text
+       ||accounts.google.com/gsi/$third-party
+       ```
+
+       即可把全网第三方网页嵌的 Google 自动弹窗登录脚本直接拦死，且完全不影响正常使用 Google。
+
 ### 二、配置完测一遍
 
 开着 TUN、保持「规则」模式，用要访问 AI 的浏览器打开下面几个页面自检：
@@ -231,6 +248,11 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
      Disable-NetAdapterBinding -Name 'Clash 出口网卡名' -ComponentID ms_tcpip6
      ```
 
+6. **进阶：自建 / 静态独享落地节点 + 链式代理（`dialer-proxy`）与独立 `Claude` 组**（可选）：
+   - 自建 VPS 或静态独享住宅 IP 直连回国线路差、晚高峰加载大型前端静态资源（如 `assets-proxy.anthropic.com`）卡死时，可在组合配置的 `proxies:` 里定义该落地节点并加上 `dialer-proxy: 链式前置`（写法见 [`Combined-Profile.template.yaml`](Combined-Profile.template.yaml) 顶部注释），再建一个 `链式前置` 策略组（`type: select`，`proxies: [REJECT]`，`use: [订阅A, ...]`）选低倍率就近机场节点中转——这样链路走「本机 → 机场高速中转 → 独享落地 → 目标网站」，既消除直连丢包卡顿，目标网站看到的最终出口也 100% 锁定在你的独享 IP。
+   - 若不想让吃大流量的 Google / YouTube 消耗独享落地流量，可单独建一个 `Claude` 组（`proxies: [自建落地, REJECT]`，不含任何机场节点以保证断链即断流绝不漏 IP），把 `anthropic` / `claude` / `withpersona` / `challenges.cloudflare.com` 相关规则与 `nameserver-policy` 指向 `Claude`，其余 Google / Gemini / ChatGPT 继续走 `AI` 组（也可在 `AI` 组 `proxies: [REJECT, Claude, ...]` 留个入口按需临时切同 IP）。
+   - `-UpdateNodes` / `--update-nodes` 仅原地替换 `proxy-providers` 下的机场 `payload:` 节点块，**不会覆盖**你手工添加的 `proxies:`、`dialer-proxy`、自定义策略组和规则（注意：不带 `--update-nodes` 完整重跑安装脚本则会按标准模板重新生成配置文件，完整重跑前注意从备份拷回自定义段）。
+
 ## 已知限制
 
 | 情况 | 怎么办 |
@@ -240,7 +262,7 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
 | 换连了新的 Wi-Fi / 手机热点，或改用 USB 网络共享 | Linux 已安装 NetworkManager 钩子自动关闭新连物理网卡的 IPv6；Windows / macOS 若新接了从未配置过的物理网卡（如新插 USB 共享网络），跑一次 `-Verify` / `--verify` 确认无公网 IPv6 绕过（双出口若换了网卡设备名，重跑一次脚本更新绑定） |
 | 机场给节点改了名，选中的 AI 节点没了 | AI 层会退回「拒绝」，重新选一个；新名字不符合 `filter` 的话，顺手改 filter |
 | 换了 AI 节点 | 出口 IP 一变就是风控点，尽量别换；真要换，把时区也换成同一地区 |
-| 某个程序在 TUN 下连不上，或者登录、通话异常 | 它可能必须拿到真实 IP，把它的域名加进 `fake-ip-filter` |
+| 某个程序在 TUN 下连不上，或者企业/校园网纯内网域名打不开 | 若它必须拿真实 IP（或内网专有域名在公共 DNS 查不到），把域名加进 `fake-ip-filter`（内网域名同步在 `nameserver-policy` 指定内网 DNS）。**注意**：若加进 `fake-ip-filter` 的是纯内网非 `.cn` 域名（如 `.org` 内网站），因配置开启了嗅探 `override-destination: true` 会把内网 IP 还原回域名、从而跳过 `no-resolve` 局域网网段规则误走境外代理，请同步在 `rules` 里加一条 `DOMAIN-SUFFIX,内网域名,DIRECT`（或放入 `sniffer.skip-domain`） |
 | 刚切换完 DNS 层或 AI 层的节点 | DNS 可能还会沿用旧连接一小会儿，重新激活一下配置 |
 | 打开广告拦截后个别网页异常 | 切回 PASS |
 | Gemini 提示地区不支持，或者打不开 | Gemini 与 Google 全系跟着 AI 层走。先确认 TUN 开着，再跑验证看「Google 认定的地区」。有的机场节点 IP 被 Google 标记了「送中」（地区显示 CN / HK），在 AI 组换一个「Google 认定的地区」正常的支持节点即可。以前在 TUN 关着时访问过 Gemini 的，清掉 google.com 的网站数据再登录 |

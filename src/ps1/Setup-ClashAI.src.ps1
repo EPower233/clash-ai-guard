@@ -204,12 +204,21 @@ function Get-MihomoGroupNow([string]$group) {
     return ''
 }
 
-# 订阅列表：Clash Verge 的 profiles.yaml 里 type: remote 的条目
+# 订阅列表：Clash Verge 的 profiles.yaml 里的条目
 function Get-Subscriptions {
     $items = @(); $cur = $null
     foreach ($l in [System.IO.File]::ReadAllLines((Join-Path $VergeDir 'profiles.yaml'), [System.Text.Encoding]::UTF8)) {
-        if ($l -match '^- uid:\s*(\S+)') { if ($cur) { $items += [pscustomobject]$cur }; $cur = @{ Uid = $Matches[1]; Type = ''; Name = ''; File = '' } }
-        elseif ($cur -and $l -match '^  (type|name|file):\s*(.*)$') { $cur[(Get-Culture).TextInfo.ToTitleCase($Matches[1])] = $Matches[2].Trim().Trim("'").Trim('"') }
+        if ($l -match '^- uid:\s*(\S+)') {
+            if ($cur) { $items += [pscustomobject]$cur }
+            $cur = @{ Uid = $Matches[1]; Type = ''; Name = ''; File = ''; Updated = ''; Opts = @() }
+        }
+        elseif ($cur -and $l -match '^  (type|name|file|updated):\s*(.*)$') {
+            $cur[(Get-Culture).TextInfo.ToTitleCase($Matches[1])] = $Matches[2].Trim().Trim("'").Trim('"')
+        }
+        elseif ($cur -and $l -match '^    (merge|script|rules|proxies|groups):\s*(\S+)') {
+            $ov = $Matches[2].Trim().Trim("'").Trim('"')
+            if ($ov -and $ov -ne 'null') { $cur.Opts += $ov }
+        }
     }
     if ($cur) { $items += [pscustomobject]$cur }
     return $items
@@ -525,6 +534,57 @@ function Invoke-Verify {
     $envProxies = @(foreach ($ev in 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY') { $v = [Environment]::GetEnvironmentVariable($ev); if ($v) { "$ev=$v" } })
     if ($envProxies.Count) {
         Mark '提醒' '环境变量代理残留' ("检测到 {0}，纯 TUN 模式下可能导致命令行或客户端连不上旧端口" -f ($envProxies -join '；'))
+    }
+    $allSubs = @(Get-Subscriptions)
+    $ovHits = @()
+    $gsPath = Join-Path $VergeDir 'profiles\Script.js'
+    if (Test-Path -LiteralPath $gsPath) {
+        $jsFlat = ((Read-Text $gsPath) -split "`n" | Where-Object { $_ -notmatch '^\s*//' } | Out-String) -replace '\s+', ''
+        if ($jsFlat -and $jsFlat -notin 'functionmain(config,profileName){returnconfig;}', 'functionmain(config){returnconfig;}') {
+            $ovHits += 'Script.js（全局脚本）'
+        }
+    }
+    if ($curSub -and $curSub.Opts) {
+        foreach ($ovUid in $curSub.Opts) {
+            $ovItem = $allSubs | Where-Object { $_.Uid -eq $ovUid -and $_.File } | Select-Object -First 1
+            if (-not $ovItem) { continue }
+            $ovPath = Join-Path $VergeDir "profiles\$($ovItem.File)"
+            if (-not (Test-Path -LiteralPath $ovPath)) { continue }
+            if ($ovItem.File -like '*.js') {
+                $jsFlat = ((Read-Text $ovPath) -split "`n" | Where-Object { $_ -notmatch '^\s*//' } | Out-String) -replace '\s+', ''
+                if ($jsFlat -and $jsFlat -notin 'functionmain(config,profileName){returnconfig;}', 'functionmain(config){returnconfig;}') {
+                    $ovHits += $ovItem.File
+                }
+            } elseif ($ovItem.File -like '*.yaml') {
+                $yRem = @((Read-Text $ovPath) -split "`n" | Where-Object { $_ -notmatch '^\s*(#|$)' -and $_ -notmatch '^(prepend|append|delete):\s*\[\]\s*$' })
+                if ($yRem.Count) { $ovHits += $ovItem.File }
+            }
+        }
+    }
+    if ($ovHits.Count) {
+        Mark '提醒' '扩展脚本或局部覆写' ("检测到 {0} 含有自定义内容；若代理页残留死节点或规则异常，请右键配置检查扩展脚本/扩展配置" -f ($ovHits -join '、'))
+    }
+    if ($isCombined -and $curSub -and $curSub.File) {
+        $combPath = Join-Path $VergeDir "profiles\$($curSub.File)"
+        $combMtime = (Get-Item -LiteralPath $combPath).LastWriteTimeUtc
+        $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        foreach ($m in [regex]::Matches($curText, '(?m)^    # setup-clash-ai source-file:\s*(\S+)\r?$')) {
+            $srcFile = $m.Groups[1].Value
+            $srcPath = Join-Path $VergeDir "profiles\$srcFile"
+            if (-not (Test-Path -LiteralPath $srcPath)) {
+                Mark '提醒' '订阅源文件缺失' "找不到 $srcFile（可能删除或重新导入过该订阅），下次换节点需完整重跑一次 .\Setup-ClashAI.ps1"
+                continue
+            }
+            $sItem = $allSubs | Where-Object { $_.File -eq $srcFile } | Select-Object -First 1
+            $sName = if ($sItem -and $sItem.Name) { $sItem.Name } else { $srcFile }
+            [int64]$sUpd = 0
+            if ($sItem -and [int64]::TryParse([string]$sItem.Updated, [ref]$sUpd) -and $sUpd -gt 0 -and ($nowEpoch - $sUpd) -ge 1209600) {
+                $days = [int][Math]::Floor(($nowEpoch - $sUpd) / 86400)
+                Mark '提醒' '机场订阅长期未更新' "订阅「$sName」已 $days 天未更新成功，请到订阅页点更新检查订阅链接是否失效（更新后运行 .\Setup-ClashAI.ps1 -UpdateNodes 同步）"
+            } elseif ((Get-Item -LiteralPath $srcPath).LastWriteTimeUtc -gt $combMtime.AddSeconds(5)) {
+                Mark '提醒' '订阅有新节点未同步' "订阅「$sName」更新过节点，运行 .\Setup-ClashAI.ps1 -UpdateNodes 可将最新节点同步进组合配置"
+            }
+        }
     }
     Check-ChromiumBrowser 'Chrome' "$env:LOCALAPPDATA\Google\Chrome\User Data\Local State" 'chrome'
     Check-ChromiumBrowser 'Edge' "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Local State" 'edge'
