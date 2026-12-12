@@ -78,6 +78,11 @@ proxy-groups:
   - name: 广告拦截
     type: select
     proxies: [PASS, REJECT]
+  # # （可选：网游加速器防串流兜底）配合 config.yaml 的 strict-route: false 与下方 25565/hypixel 规则使用：
+  # # 加速器正常钩住游戏时流量在驱动层直通加速器；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切 DIRECT），防掉进共享机场 IP 被封号。
+  # - name: 游戏防串流
+  #   type: select
+  #   proxies: [REJECT, DIRECT]
   # 全局模式（Clash Verge 首页切到「全局」）用这个组：默认跟「其他」层走，选 AI 就一切走 AI 节点。
   - name: GLOBAL
     type: select
@@ -289,6 +294,17 @@ rules:
   - IP-CIDR,160.79.104.0/21,AI,no-resolve
   - IP-CIDR6,2607:6bc0::/32,AI,no-resolve
   - IP-ASN,399358,AI,no-resolve
+  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+  - PROCESS-NAME,leishenSdk.exe,DIRECT
+  - PROCESS-NAME,leigod.exe,DIRECT
+  - PROCESS-NAME,uu.exe,DIRECT
+  - PROCESS-NAME,uupersistent.exe,DIRECT
+  - DOMAIN-SUFFIX,leigod.com,DIRECT
+  - DOMAIN-SUFFIX,nn.com,DIRECT
+  - DOMAIN-SUFFIX,uu.163.com,DIRECT
+  # # （可选）配合上方「游戏防串流」组使用：拦下漏钩的 Minecraft / Hypixel 联机连接（保留 80/443 正常浏览官网论坛）
+  # - DST-PORT,25565,游戏防串流
+  # - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流
   # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,DIRECT
   - GEOSITE,private,DIRECT
@@ -365,6 +381,16 @@ dns:
     - 'stun.*.*.*'
     # QQ 快捷登录：必须解析到 127.0.0.1
     - 'localhost.ptlogin2.qq.com'
+    # 网游加速器（雷神 / UU 等 WFP 进程驱动）与 Minecraft 正版联机：驱动靠真实目标 IP 识别接管，拿 198.18.x.x 假 IP 会漏钩掉进代理
+    - '+.leigod.com'
+    - '+.nn.com'
+    - '+.uu.163.com'
+    - '+.hypixel.net'
+    - '+.mojang.com'
+    - '+.minecraft.net'
+    - '+.minecraftservices.com'
+    - '*.xboxlive.com'
+    - '+.lunarclientprod.com'
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
   # 固定例外：代理节点自身的地址，直连国内加密 DNS（阿里 + 腾讯）。
@@ -393,6 +419,9 @@ dns:
     'rule-set:loyal-private': ['system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
     'geosite:private': ['system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
     # 3. 国内域名 → 国内加密 DNS 直连
+    '+.leigod.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.nn.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.uu.163.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
     'rule-set:loyal-direct': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
 
 sniffer:

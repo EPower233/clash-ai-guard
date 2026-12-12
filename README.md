@@ -83,6 +83,7 @@ flowchart LR
 | 双出口 | no | `-DualExit no\|all\|split` / `--dual-exit`，见[双出口](#双出口可选) |
 
 其他参数：
+- `-GameAccel` / `--game-accel`：兼容雷神、UU 等 WFP 内核驱动网游加速器——将 TUN 的 `strict-route` 设为 `false`（消除内核过滤抢流导致的 `Permission denied: getsockopt`），并加入「游戏防串流」策略组（默认 `REJECT`），防止忘开加速器或漏钩时联机流量误走共享机场 IP 触发封号。
 - `-UpdateNodes` / `--update-nodes`：在 Clash Verge 更新机场订阅后，原地刷新「组合配置」里的内联节点（不需要管理员 / `sudo`，也不用重答问题）。
 - `-Yes` / `--yes`：执行前不再确认。
 - `-SkipSystem` / `--skip-system`：只改 Clash，不动时区和网卡。
@@ -91,7 +92,7 @@ flowchart LR
 - `-RestartClash` / `--restart-clash`：由脚本自动退出 Clash Verge，改完配置后再重新打开（交互运行时也可以直接在提示处输入 `q` 回车）。
 
 **会改什么**：
-- Clash Verge 的 `config.yaml`：切到 `rule`（规则）模式，关 IPv6，TUN 开启自动路由、严格路由，DNS 劫持补齐 `any:53` 与 `tcp://any:53`（macOS 与 Linux 同时将 TUN 栈设为 `mixed`，Linux 固定设备名 `Mihomo`，Windows 自动修复非法 `stack` 值）。
+- Clash Verge 的 `config.yaml`：切到 `rule`（规则）模式，关 IPv6，TUN 栈统一设为 `mixed`，开启自动路由、严格路由（加 `-GameAccel` / `--game-accel` 时设为 `false` 以兼容网游加速器内核驱动），DNS 劫持补齐 `any:53` 与 `tcp://any:53`（Linux 同时固定设备名 `Mihomo`）。
 - `verge.yaml`：关 DNS 覆写、关系统代理。
 - 全局扩展覆写配置（`Merge.yaml`）：重写（仅在 `all` 双出口下写全局 `interface-name`；`split` 模式不在全局覆写里锁死网卡）。
 - 「组合配置」与「安全直连」：新建或更新，并将「组合配置」设为当前配置。
@@ -220,7 +221,7 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
    ```
 
 2. **Clash Verge 与系统网络设置**：
-   - TUN 打开 Auto Route 与 Strict Route，DNS 劫持设为 `any:53` + `tcp://any:53`（macOS / Linux 的 TUN Stack 设为 `mixed`）；仅双出口 `all` 模式关掉 Auto Detect Interface。
+   - TUN 打开 Auto Route 与 Strict Route（同机使用雷神 / UU 等内核驱动网游加速器时关掉 Strict Route），TUN Stack 设为 `mixed`，DNS 劫持设为 `any:53` + `tcp://any:53`；仅双出口 `all` 模式关掉 Auto Detect Interface。
    - 关掉 Clash 的 IPv6、DNS 覆写与首页「系统代理」，并按上文各系统说明关闭活动物理网卡的 IPv6（Linux 另需设 `rp_filter=2` 及放行 `firewalld` 的 `Mihomo` 接口）。
    - 全局扩展覆写配置（`profiles\Merge.yaml`）改成：
 
@@ -253,6 +254,10 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
    - 若不想让吃大流量的 Google / YouTube 消耗独享落地流量，可单独建一个 `Claude` 组（`proxies: [自建落地, REJECT]`，不含任何机场节点以保证断链即断流绝不漏 IP），把 `anthropic` / `claude` / `withpersona` / `challenges.cloudflare.com` 相关规则与 `nameserver-policy` 指向 `Claude`，其余 Google / Gemini / ChatGPT 继续走 `AI` 组（也可在 `AI` 组 `proxies: [REJECT, Claude, ...]` 留个入口按需临时切同 IP）。
    - `-UpdateNodes` / `--update-nodes` 仅原地替换 `proxy-providers` 下的机场 `payload:` 节点块，**不会覆盖**你手工添加的 `proxies:`、`dialer-proxy`、自定义策略组和规则（注意：不带 `--update-nodes` 完整重跑安装脚本则会按标准模板重新生成配置文件，完整重跑前注意从备份拷回自定义段）。
 
+7. **进阶：网游加速器（雷神 / UU 等）与 Minecraft / Hypixel 同开兼容及防串流封号**（可选，脚本加 `-GameAccel` / `--game-accel` 可一键配好）：
+   - **三层常见冲突原因**：① Fake-IP 返回 `198.18.x.x` 假地址会让加速器的 WFP 进程驱动（如雷神 `nfwfp.sys`）认不出海外游戏服真实 IP 而**漏钩**，流量掉进 Clash「其他」层共享机场节点极易触发 Hypixel `Security Alert` 等异地共享 IP 封号；② 放行真实 IP 让加速器钩住后，Clash TUN 默认的 `strict-route: true` 会在 Windows WFP 内核层拦截被加速器拐出 `Mihomo` 网卡的连接，Java 直接报错 `java.net.SocketException: Permission denied: connect / getsockopt`（`WSAEACCES`）；③ Java 17+ 默认使用 IPv6 双栈 Socket（`::`），部分加速器本地中转端口仅监听 IPv4（如 `0.0.0.0:10908`）可能漏接。
+   - **配置方法**：模板已默认把雷神 / UU 进程与控制域名设为直连，并将加速器与 Minecraft / Mojang / Xbox Live / Lunar Client 域名放入 `fake-ip-filter` 返回真实 IP。同开加速器时，将 `config.yaml` 的 `strict-route` 设为 `false`（保留 `auto-route: true` 与 `stack: mixed`），取消 [`Combined-Profile.template.yaml`](Combined-Profile.template.yaml) 中 `游戏防串流` 组及 `25565` / `hypixel.net` 规则注释；若使用移除 JVM 参数框的启动器（如新版 Lunar Client）仍遇双栈连接异常，添加用户环境变量 `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true` 后重启启动器即可。
+
 ## 已知限制
 
 | 情况 | 怎么办 |
@@ -267,7 +272,8 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
 | 打开广告拦截后个别网页异常 | 切回 PASS |
 | Gemini 提示地区不支持，或者打不开 | Gemini 与 Google 全系跟着 AI 层走。先确认 TUN 开着，再跑验证看「Google 认定的地区」。有的机场节点 IP 被 Google 标记了「送中」（地区显示 CN / HK），在 AI 组换一个「Google 认定的地区」正常的支持节点即可。以前在 TUN 关着时访问过 Gemini 的，清掉 google.com 的网站数据再登录 |
 | 无论切什么节点都很卡，或 Google 仍显示中国 / 当前城市 | 先跑一次 `--verify` / `-Verify` 重点看五项：① 物理网卡是否还留着公网 IPv6 / IPv6 默认路由 / IPv6 DNS（会绕过 IPv4 TUN 一边撞墙超时一边泄露真实城市）；② 浏览器是否关了 HTTP/3（QUIC）、安全 DNS（DoH）与 WebRTC；③ 系统时间是否准确（双系统切回常歪几小时导致 DoH 与节点握手失败）；④ macOS 的 TUN 栈是否为 `mixed`、系统 DNS 是否真的拿到 `198.18.x.x`；⑤ 看 Google 搜索页底部的来源小字：「根据你的设备」= 在 macOS 定位服务里关掉浏览器权限，「根据你的 IP 地址」= 排查 IPv6 / DNS / WebRTC 泄露，「根据你过去的活动记录」= 账号在手机等设备上留下的历史定位 |
-| 开着 TUN 时，有的局域网工具、Docker / Podman 容器网桥或其他 VPN 用不了 | `strict-route` 会拦截不经 Clash TUN 的转发连接，用它们时先关 TUN（或在 TUN 设置里按需加 `route-exclude-address`） |
+| 开着 TUN 时，网游加速器（雷神 / UU 等）加速失败、Minecraft 进服报 `Permission denied: getsockopt`，或担心漏钩走机场被封号 | `strict-route: true` 的 WFP 内核过滤会拦截被加速器驱动重定向出 TUN 的连接；运行脚本加 `-GameAccel` / `--game-accel`（或手动将 `config.yaml` 中 `strict-route` 改为 `false` 并启用模板中的「游戏防串流」组），详见上文手动配置第 7 条 |
+| 开着 TUN 时，有的局域网工具、Docker / Podman 容器网桥或其他 VPN 用不了 | `strict-route` 会拦截不经 Clash TUN 的转发连接，用它们时先关 TUN（或在 `config.yaml` 将 `strict-route` 设为 `false` / 按需加 `route-exclude-address`） |
 | Google 的大流量（YouTube、Chrome 和安卓更新）也走 AI 层 | 这是为了让整个 Google 账号与 Gemini / AI Studio 保持同一出口 IP、不暴露真实地区；在意流量的话，给 AI 组选流量充裕或低倍率的干净节点 |
 
 ## 维护与构建

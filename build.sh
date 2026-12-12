@@ -47,13 +47,25 @@ build_all() {
     read_clean safe_tmpl "$ROOT_DIR/src/yaml/safe-direct.tmpl.yaml"
 
     # 1. 生成 Combined-Profile.template.yaml（手动配置模板）
-    local manual_comb_hdr manual_comb_prov manual_chain_grp comb_manual
+    local manual_comb_hdr manual_comb_prov manual_chain_grp manual_game_grp manual_game_rules comb_manual
     IFS= read -r -d '' manual_chain_grp <<'EOF' || true
   # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，首项 REJECT 防漏
   # - name: 链式前置
   #   type: select
   #   proxies: [REJECT]
   #   use: [订阅A, 订阅B]
+EOF
+    IFS= read -r -d '' manual_game_grp <<'EOF' || true
+  # # （可选：网游加速器防串流兜底）配合 config.yaml 的 strict-route: false 与下方 25565/hypixel 规则使用：
+  # # 加速器正常钩住游戏时流量在驱动层直通加速器；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切 DIRECT），防掉进共享机场 IP 被封号。
+  # - name: 游戏防串流
+  #   type: select
+  #   proxies: [REJECT, DIRECT]
+EOF
+    IFS= read -r -d '' manual_game_rules <<'EOF' || true
+  # # （可选）配合上方「游戏防串流」组使用：拦下漏钩的 Minecraft / Hypixel 联机连接（保留 80/443 正常浏览官网论坛）
+  # - DST-PORT,25565,游戏防串流
+  # - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流
 EOF
     IFS= read -r -d '' manual_comb_hdr <<'EOF' || true
 # 组合配置模板：订阅只当节点来源；三层 DNS / AI / 其他 各选各的节点。
@@ -113,10 +125,12 @@ EOF
     replace_tok "$comb_manual" '{{AI_FILTER}}' "'新加坡|狮城|台湾|日本|韩国|美国|加拿大|英国|德国|法国|荷兰|澳大利亚|Singapore|Taiwan|Japan|Korea|United States|USA|Canada|United Kingdom|Germany|France|Netherlands|Australia'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AI_EXCLUDE}}' "'香港|澳门|中国|俄罗斯|伊朗|朝鲜|Hong Kong|HongKong|Macau|China|Russia'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AD_PROXIES}}' '[PASS, REJECT]'; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{GAME_GROUP}}' "$manual_game_grp"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SPLIT_GROUP}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_AI_CORE}}' "$ai_core"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_AI_EXCLUDE}}' "$ai_exclude"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{DIRECT_TARGET}}' 'DIRECT'; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{GAME_RULES}}' "$manual_game_rules"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{PROXY_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{DIRECT_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
