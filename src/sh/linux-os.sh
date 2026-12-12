@@ -79,109 +79,24 @@ find_mihomo() {
     done
 }
 
-# split 双出口：分别下载 1 MB，看是哪块网卡在收（会经 Clash 出口用掉约 1 MB 流量）
-test_split_exit() {
-    local kind url range want other what w0 o0 got w o detail probe
-    for kind in proxy direct; do
-        if [[ $kind == proxy ]]; then url='https://speed.cloudflare.com/__down?bytes=1048576' range='' want=$1 other=$2 what="代理流量走 Clash 出口（$1）"
-        else url='https://mirrors.aliyun.com/ubuntu/ls-lR.gz' range='0-1048575' want=$2 other=$1 what="直连流量走默认出口（$2）"; fi
-        w0=$(cat "/sys/class/net/$want/statistics/rx_bytes" 2>/dev/null || echo 0)
-        o0=$(cat "/sys/class/net/$other/statistics/rx_bytes" 2>/dev/null || echo 0)
-        got=$(curl -s -o /dev/null -m 30 ${range:+-r "$range"} -w '%{size_download}' "$url" 2>/dev/null); got=${got%%.*}; got=${got:-0}
-        w=$(( $(cat "/sys/class/net/$want/statistics/rx_bytes" 2>/dev/null || echo 0) - w0 ))
-        o=$(( $(cat "/sys/class/net/$other/statistics/rx_bytes" 2>/dev/null || echo 0) - o0 ))
-        detail="$want 收到 $(( w / 1024 )) KB，$other 收到 $(( o / 1024 )) KB"
-        if (( got < 524288 )); then mark 跳过 "$what" "下载没成功（只下到 $(( got / 1024 )) KB）"
-        elif (( w * 10 >= got * 9 && o * 2 < got )); then mark 通过 "$what" "$detail"
-        elif [[ $kind == direct ]] && (( o * 10 >= got * 9 )); then
-            if [[ $(cat "/sys/class/net/$want/operstate" 2>/dev/null) != up ]]; then
-                mark 通过 "默认出口（$want）未连接已自动切备用" "$detail（已正常改走 $other）"
-            else
-                probe=$(curl --interface "$want" -s -o /dev/null -m 4 -w '%{http_code}' 'https://223.5.5.5/resolve?name=qq.com&type=A' 2>/dev/null)
-                if [[ $probe != 200 ]]; then mark 通过 "默认出口（$want）断外网已自动切备用" "$detail（当前不通外网，已正常改走 $other）"
-                else mark 失败 "$what" "$detail"; fi
-            fi
-        else mark 失败 "$what" "$detail"; fi
-    done
-}
+nic_rx_bytes() { cat "/sys/class/net/$1/statistics/rx_bytes" 2>/dev/null || echo 0; }
+nic_tx_bytes() { cat "/sys/class/net/$1/statistics/tx_bytes" 2>/dev/null || echo 0; }
+nic_is_up() { [[ $(cat "/sys/class/net/$1/operstate" 2>/dev/null) == up ]]; }
+route_if() { ip -4 route get "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}'; }
 
 verify() {
     VERIFY_OK=0 VERIFY_BAD=0
-    local c a='' d n tun_if mode='' clash_if='' def_if='' before=0 dev listen sent w gl v6 v6rt dual_text=否
+    local d n tun_if mode='' clash_if='' def_if='' listen v6 v6rt
     tun_if=$(ip -o -4 addr show 2>/dev/null | awk '{split($4, a, "/"); if (a[1] == "198.18.0.1") { print $2; exit }}')
     read_dual_exit_merge
     mode=$DE_MODE clash_if=$DE_CLASH def_if=$DE_DEF
     if [[ -n $mode && -z $def_if ]]; then
         for d in /sys/class/net/*; do
             n=${d##*/}
-            [[ -e $d/device && $n != "$clash_if" && $(cat "$d/operstate" 2>/dev/null) == up ]] && { def_if=$n; break; }
+            [[ -e $d/device && $n != "$clash_if" ]] && nic_is_up "$n" && { def_if=$n; break; }
         done
     fi
-    [[ $mode == all ]] && dual_text="all（开 TUN 时一切走 $clash_if，关 TUN 走 $def_if）"
-    [[ $mode == split ]] && dual_text="split（代理走 $clash_if，直连走 $def_if）"
-    read_active_profile_state
-    say ''
-    say "TUN：$([[ -n $tun_if ]] && echo "开（$tun_if）" || echo 关)；当前配置：${CUR_NAME:-未知}；双出口：$dual_text" "$CYAN"
-    if (( ! COMBINED_ACTIVE && ! SAFE_ACTIVE )); then
-        mark 失败 '当前启用的配置' "当前是「${CUR_NAME:-$CUR_UID}」，不是「组合配置」或「安全直连」，分流与防泄露规则未生效：请到订阅页启用「组合配置」"
-    fi
-    check_active_groups
-    if [[ -n $tun_if ]]; then
-        if (( SAFE_ACTIVE )); then
-            if [[ -z $(trace https://claude.ai/cdn-cgi/trace) ]]; then mark 通过 '安全直连已拦截 AI（claude.ai）' '连接已拒绝，未用真实 IP 发出'
-            else mark 失败 '安全直连未拦住 AI' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式'; fi
-            if [[ -z $(curl -sI -m 8 https://withpersona.com/ 2>/dev/null) ]]; then mark 通过 '安全直连已拦截 KYC（withpersona.com）' '连接已拒绝，未用真实 IP 发出'
-            else mark 失败 '安全直连未拦住 KYC' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式'; fi
-            if [[ -z $(curl -sI -m 8 https://www.google.com/generate_204 2>/dev/null) ]]; then mark 通过 '安全直连已拦截 Google' '连接已拒绝，未用真实 IP 发出'
-            else mark 失败 '安全直连未拦住 Google' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式'; fi
-            c=$(curl -s -m 12 https://myip.ipip.net 2>/dev/null)
-            if [[ -n $c ]]; then mark 通过 '其余网站与国内必应正常直连' "$(trim "$c")"; else mark 失败 '其余网站正常直连' '没有响应'; fi
-        else
-            [[ $mode == all && -n $def_if ]] && before=$(cat "/sys/class/net/$def_if/statistics/tx_bytes" 2>/dev/null || echo 0)
-            c=$(trace https://claude.ai/cdn-cgi/trace)
-            if [[ -z $c ]]; then mark 失败 'Claude 走 AI 节点' '没有响应：AI 组是不是还停在「拒绝」？'
-            elif [[ $(kv loc "$c") =~ ^(CN|HK|MO|RU|IR|KP)$ ]]; then mark 失败 'Claude 走 AI 节点' "出口 $(kv ip "$c") 在 $(kv loc "$c")，这个地区不支持 AI"
-            else mark 通过 'Claude 走 AI 节点' "出口 $(kv ip "$c")，地区 $(kv loc "$c")"; fi
-            c=$(trace https://challenges.cloudflare.com/cdn-cgi/trace)
-            if [[ -z $c ]]; then mark 失败 'Cloudflare 验证码走 AI 节点' '没有响应：AI 组是不是还停在「拒绝」？'
-            elif [[ $(kv loc "$c") =~ ^(CN|HK|MO|RU|IR|KP)$ ]]; then mark 失败 'Cloudflare 验证码走 AI 节点' "出口 $(kv ip "$c") 在 $(kv loc "$c")，未走支持 AI 的节点"
-            else mark 通过 'Cloudflare 验证码走 AI 节点' "出口 $(kv ip "$c")，地区 $(kv loc "$c")"; fi
-            gl=$(curl -s -m 15 -A "$VERIFY_UA" -H 'Accept-Language: en-US' https://www.youtube.com/ 2>/dev/null | grep -oE '"GL":"[A-Z]{2}"' | head -1 | cut -d'"' -f4)
-            if [[ -z $gl ]]; then mark 跳过 'Google 认定的地区' '没取到（YouTube 没有响应）'
-            elif [[ $gl =~ ^(CN|HK|MO)$ ]]; then mark 失败 'Google 认定的地区' "Google 认为你在 $gl，Gemini 等 Google AI 可能用不了：给 AI 组换一个未被 Google 送中的节点"
-            else mark 通过 'Google 认定的地区' "$gl（Google 全系均走 AI 层）"; fi
-            c=$(trace https://www.cloudflare.com/cdn-cgi/trace)
-            if [[ -n $c ]]; then mark 信息 '其他网站的出口' "$(kv ip "$c")，地区 $(kv loc "$c")（应是「其他」层所选节点）"; check_clock_skew "$(kv ts "$c")"; else mark 失败 '其他网站的出口' '没有响应'; fi
-            c=$(curl -s -m 12 https://myip.ipip.net 2>/dev/null)
-            if [[ -n $c ]]; then mark 信息 '国内网站直连' "$(trim "$c")"; else mark 失败 '国内网站直连' '没有响应'; fi
-            a=$(dns_a claude.ai)
-            if [[ $a == 198.18.* ]]; then mark 通过 'DNS 被 Clash 接管' "查询拿到假 IP $a"; else mark 失败 'DNS 被 Clash 接管' "拿到的是 ${a:-（没有结果）}"; fi
-            if command -v dig >/dev/null 2>&1; then
-                w=$(dig +short TXT whoami.ds.akahelp.net 2>/dev/null | tr -d '"' | grep '^ecs' | tr '\n' ' ')
-                if [[ -n $w ]]; then mark 信息 'Clash 自己的境外查询出口' "$w"; else mark 跳过 'Clash 自己的境外查询出口' '查询没有返回'; fi
-            else
-                mark 跳过 'Clash 自己的境外查询出口' '没装 dig（dnsutils / bind-utils）'
-            fi
-            if [[ $mode == all && -n $def_if ]]; then
-                sent=$(( $(cat "/sys/class/net/$def_if/statistics/tx_bytes" 2>/dev/null || echo 0) - before ))
-                if (( sent < 65536 )); then mark 通过 "默认出口（$def_if）基本不发数据" "测试期间只发出 $(( sent / 1024 )) KB"
-                else mark 失败 "默认出口（$def_if）基本不发数据" "测试期间发出 $(( sent / 1024 )) KB"; fi
-            fi
-            if [[ $mode == split && -n $def_if ]]; then test_split_exit "$clash_if" "$def_if"; fi
-        fi
-    else
-        mark 跳过 'Claude / DNS 相关检查' 'TUN 关着时这些请求会直连出去，所以不测；打开 TUN 后再运行一次 --verify'
-        c=$(trace https://www.cloudflare.com/cdn-cgi/trace)
-        if [[ -n $c ]]; then mark 信息 'TUN 关时的出口' "$(kv ip "$c")，地区 $(kv loc "$c")（应是本地网络）"; check_clock_skew "$(kv ts "$c")"; fi
-        if [[ -n $mode ]]; then
-            dev=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
-            if [[ -n $dev ]] && { [[ -n $def_if && $dev == "$def_if" ]] || [[ -z $def_if && $dev != "$clash_if" ]]; }; then
-                mark 通过 "TUN 关时走默认出口（$def_if）" "系统选 $dev"
-            else
-                mark 失败 "TUN 关时走默认出口（$def_if）" "系统选 ${dev:-（没有路由）}"
-            fi
-        fi
-    fi
+    verify_tunnel_probes "$tun_if" "$mode" "$clash_if" "$def_if"
     # 组合配置只走 IPv4：物理网卡上有公网 IPv6 或 IPv6 默认路由时，流量和 WebRTC 可能绕过 Clash
     v6='' v6rt=''
     for d in /sys/class/net/*; do
@@ -202,7 +117,7 @@ verify() {
         mark 失败 '反向路径校验兼容 TUN（rp_filter）' "当前 all=${rp_all:-?}、default=${rp_def:-?}（严格模式 1 会丢弃 TUN 与双出口回包，重新运行脚本或设 net.ipv4.conf.all.rp_filter=2）"
     fi
     if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        [[ -n $tun_if && $a != 198.18.* && $SAFE_ACTIVE -eq 0 ]] && fw_hint='（检测到 firewalld 运行中：若未放行 Mihomo 接口，运行 sudo firewall-cmd --zone=trusted --add-interface=Mihomo --permanent && sudo firewall-cmd --zone=trusted --add-interface=Mihomo）'
+        [[ -n $tun_if && $LAST_DNS_A != 198.18.* && $SAFE_ACTIVE -eq 0 ]] && fw_hint='（检测到 firewalld 运行中：若未放行 Mihomo 接口，运行 sudo firewall-cmd --zone=trusted --add-interface=Mihomo --permanent && sudo firewall-cmd --zone=trusted --add-interface=Mihomo）'
         [[ -n $fw_hint ]] && mark 提醒 'firewalld 检查提示' "$fw_hint"
     fi
     listen=$(ss -H -lun 2>/dev/null | awk '{print $4}' | grep -E ':1053$')
@@ -394,19 +309,9 @@ set_dual_exit_network() {
 }
 
 main() {
-    local i k d dual_text=否
+    local i k d dual_text=否 tun_on=0
     local -a names=() nics=()
-    if (( EUID == 0 )) && [[ -z $CLASH_DIR ]]; then
-        die '请用普通用户运行，不要加 sudo：配置在你自己的用户目录里，需要 root 的步骤脚本会自己调用 sudo。'
-    fi
-    [[ -f $VERGE_DIR/profiles.yaml ]] || die "找不到 Clash Verge 的配置目录 $VERGE_DIR。请先安装 Clash Verge Rev 并至少打开一次。"
-    if (( VERIFY )); then verify; exit $?; fi
-    if (( UPDATE_NODES )); then update_nodes; exit $?; fi
-
-    say '=== Clash Verge 分流配置：安全连接 AI、合理分流、安全连接代理 ===' "$CYAN"
-    (( DRY_RUN )) && say '（演练模式：只生成并检查配置，不改任何东西）' "$YELLOW"
-
-    # 1–2. 选订阅与筛 AI 节点
+    preflight_and_dispatch
     select_subscriptions_and_ai
 
     # 3. 时区
@@ -420,18 +325,8 @@ main() {
         die "没有这个时区：$TIMEZONE（用 timedatectl list-timezones 查，或填 skip）"
     fi
 
-    # 4. 广告拦截默认开不开
-    [[ -n $ADBLOCK ]] || { ask_choice '广告拦截默认开吗？on / off' off on off; ADBLOCK=$REPLY_VAL; }
-
-    # 5. 双出口
-    if [[ -z $DUAL_EXIT ]]; then
-        say ''
-        say '双出口：电脑同时连着两个网络（比如网线和手机热点）时，可以让流量分开走。只有一个网络就选 no。'
-        say '  split  直连流量走「默认出口」，代理流量（所有节点）走「Clash 出口」，默认出口断网自动切备用（校园网+手机热点省流量首选）'
-        say '  all    开 TUN 时一切经 Clash 从「Clash 出口」出去，关 TUN 时一切走「默认出口」（严格隔离内网首选）'
-        ask_choice '用哪种？no / all / split' no no all split yes; DUAL_EXIT=$REPLY_VAL
-        [[ $DUAL_EXIT == yes ]] && DUAL_EXIT=all
-    fi
+    # 4–5. 广告拦截与双出口
+    ask_adblock_and_dual_exit
     if [[ $DUAL_EXIT != no ]]; then
         local def_wired=0 def_wifi=0 kind def_role clash_role lan_if found
         for d in /sys/class/net/*; do [[ -e $d/device ]] && nics+=("${d##*/}"); done
@@ -484,11 +379,7 @@ main() {
 
     # 生成两份配置并用内核检查（--dry-run 在此结束退出）
     build_and_validate_profiles
-
-    # 退出 Clash Verge 前先确认 config.yaml 格式与 sudo 权限，免得输密码或报错时一直断着代理
-    if grep -Eq '^tun:[[:space:]]*[{][[:space:]]*[^}[:space:]]' "$VERGE_DIR/config.yaml" 2>/dev/null; then
-        die 'config.yaml 里的 tun 是单行写法，脚本没法安全修改：先在 Clash Verge 的 TUN 设置里改一项再改回来（让它重新保存），然后重新运行。什么都没改。'
-    fi
+    check_tun_yaml_format
     SUDO=()
     if (( ! SKIP_SYSTEM && EUID != 0 )); then
         command -v sudo >/dev/null 2>&1 || die '改时区、对时和网络设置需要 sudo；只想改 Clash 就加 --skip-system。什么都没改。'
@@ -497,17 +388,9 @@ main() {
         SUDO=(sudo)
     fi
 
-    # 趁 Clash Verge 还开着预放规则集，然后退出（或等待退出）Clash Verge
     download_missing_rulesets
     wait_or_quit_clash
-
-    # 备份
-    local backup; backup="$VERGE_DIR/setup-backup-$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$backup/profiles" || die "建不了备份目录 $backup，什么都没改。"
-    for k in config.yaml verge.yaml profiles.yaml; do
-        [[ -f $VERGE_DIR/$k ]] && { cp -p "$VERGE_DIR/$k" "$backup/" || die "备份 $k 失败，什么都没改。"; }
-    done
-    [[ -f $VERGE_DIR/profiles/Merge.yaml ]] && { cp -p "$VERGE_DIR/profiles/Merge.yaml" "$backup/profiles/" || die '备份 Merge.yaml 失败，什么都没改。'; }
+    create_backup_dir
     {
         echo "# 时区"; current_timezone
         echo "# rp_filter"; grep -H . /proc/sys/net/ipv4/conf/{all,default}/rp_filter 2>/dev/null
@@ -521,10 +404,9 @@ main() {
                 [[ -n $k && $k != -- ]] && nmcli -g ipv6.method,ipv4.route-metric connection show "$k" 2>/dev/null | sed "s/^/$k (${d##*/}): /"
             done
         fi
-    } > "$backup/system-state.txt" 2>&1
-    say "已备份到 $backup" "$GREEN"
+    } > "$BACKUP_DIR/system-state.txt" 2>&1
+    say "已备份到 $BACKUP_DIR" "$GREEN"
 
-    # 系统设置
     if (( SKIP_SYSTEM )); then
         say '按 --skip-system 跳过时区、对时和网络设置' "$YELLOW"
     else
@@ -536,7 +418,6 @@ main() {
         if [[ $DUAL_EXIT != no ]]; then set_dual_exit_network; fi
     fi
 
-    # Clash Verge 基础设置：config.yaml
     load_lines "$VERGE_DIR/config.yaml"
     set_top_key mode rule
     set_top_key ipv6 false
@@ -548,23 +429,12 @@ main() {
     if [[ $DUAL_EXIT == all ]]; then set_tun_key auto-detect-interface false; else set_tun_key auto-detect-interface true; fi
     save_lines "$VERGE_DIR/config.yaml" || die '写 config.yaml 失败。'
 
-    # 写入 verge.yaml、Merge.yaml、组合配置、安全直连并按需重开 Clash Verge
-    write_verge_and_profiles "$backup"
+    write_verge_and_profiles "$BACKUP_DIR"
 
-    say ''
-    say '=== 配置完成，接下来请手动做三件事 ===' "$GREEN"
-    if [[ -n $(group_now AI) ]]; then say '  1. Clash Verge 已经在用「组合配置」。'
-    elif clash_running; then say '  1. Clash Verge 在运行：到「订阅」页确认「组合配置」是当前配置（没有的话点一下它）。'
-    else say '  1. 打开 Clash Verge（会自动启用「组合配置」）。'; fi
-    say '  2. 马上到「代理」页，在 AI 组里选一个节点（AI 组默认是「拒绝」，不选的话 AI 与 Google 全系都连不上）。'
-    say '     「其他」组选日常代理节点即可（Google / Gemini 与 Cloudflare 验证码已归入 AI 组，「其他」组选低倍率或香港节点也不影响 AI）。'
-    if ip -o -4 addr show 2>/dev/null | grep -q ' 198\.18\.0\.1/'; then say '  3. 确认首页的「虚拟网卡模式」（TUN）开着（现在是开的）。'
-    else say '  3. 回首页打开「虚拟网卡模式」（TUN；第一次会要求安装服务）。'; fi
-    say '     不使用代理时，在「订阅」页点一下「安全直连」（保持「规则」模式与 TUN 开启，勿切首页的「直连」模式），即可直连上网并封死 AI / KYC / Google 防泄露。'
-    say '     日后在 Clash Verge 更新了机场订阅时，运行  bash setup-clash-ai.sh --update-nodes  即可同步新节点。'
-    say '  然后运行  bash setup-clash-ai.sh --verify  检查。'
+    ip -o -4 addr show 2>/dev/null | grep -q ' 198\.18\.0\.1/' && tun_on=1
+    print_finish_steps "$tun_on"
     say '  浏览器也要关掉 HTTP/3（chrome://flags/#enable-quic → Disabled）和安全 DNS，不然会出现切任何节点都卡或绕过分流。' "$YELLOW"
-    say "  恢复原样：退出 Clash Verge，把 $backup 里的文件拷回 $VERGE_DIR（原来的时区、rp_filter、IPv6 和网络状态记在同目录的 system-state.txt 里；恢复 IPv6 用 nmcli connection modify '连接名' ipv6.method auto）。"
+    say "  恢复原样：退出 Clash Verge，把 $BACKUP_DIR 里的文件拷回 $VERGE_DIR（原来的时区、rp_filter、IPv6 和网络状态记在同目录的 system-state.txt 里；恢复 IPv6 用 nmcli connection modify '连接名' ipv6.method auto）。"
     (( NTP_SET )) && say "  对时设置在 $NTP_DROPIN，删掉它再运行 sudo systemctl restart systemd-timesyncd 就恢复。"
     (( RPFILTER_SET )) && say "  rp_filter 设置在 $RPFILTER_CONF，删掉它再运行 sudo sysctl --system 就恢复默认。"
     (( NM_IPV6_HOOK_SET )) && say "  新网络自动关 IPv6 钩子在 $NM_IPV6_DISPATCHER，删掉它并用 sudo sysctl -w net.ipv6.conf.网卡名.disable_ipv6=0 即可恢复。"
