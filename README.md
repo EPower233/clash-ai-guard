@@ -64,9 +64,10 @@ flowchart LR
 | GLOBAL | 首页切到「全局」时用。默认跟「其他」走，选 AI 就一切走 AI 节点 |
 | 广告拦截 | 开关：PASS = 关（默认），REJECT = 开 |
 
-- **规则**：精准拒绝境外与高风控服务（Cloudflare 验证 / Google 全系 / AI / KYC / 必应 / 代理列表）的 HTTP/3（QUIC），配合内核 `QUIC` SNI 嗅探（连走国内 IP 的 Google QUIC 也一并拦下强制回退普通 HTTPS），同时**放行国内直连应用与局域网的原生 QUIC**（不误伤腾讯会议、微信视频、B 站等）；把 `challenges.cloudflare.com` 与 Google 所有策略（`GEOSITE` 全子分类、核心域名与 `GEOIP,google`）连同 AI 规则一并交给 AI 层——细分为 `ai-core`（Google 核心域名、Claude / Character.AI / Suno / 必应 Copilot 接口，以及 Persona、SheerID、Onfido、Veriff、Jumio 等海外 KYC 身份核验，防认证跳出口）和 `ai-auth`（Turnstile / hCaptcha / Arkose 验证码、Apple ID、Stripe 与前端遥测），配合 MetaCubeX 的 AI 列表、内置 `GEOSITE,category-ai-!cn` 离线兜底以及 Google / Anthropic IP 段兜底；同时用 `ai-exclude` 把 HuggingFace、Ollama、ComfyUI 等动辄数 GB 且不锁账号地区的模型仓库改送到「其他」层（避免跑空高倍率 AI 节点流量，切「安全直连」时也不误杀 Ollama 等直连源）。其余按 Loyalsoldier 的规则：国内和局域网直连（带内置 `private` 离线兜底），其余境外与必应搜索走「其他」。
-- **为什么用 `type: inline` 内联订阅节点**：Clash Verge Rev 2.5.10+ 在服务模式下会把运行配置拷进独立沙盒目录（如 Linux `/var/lib/clash-verge-service/users/<uid>/runtime`、Windows `C:\ProgramData\clash-verge-service`）并开启 Mihomo `SAFE_PATHS` 校验，但不会把本地 `./profiles/*.yaml` 一并拷入沙盒，导致传统 `type: file` 引用订阅文件在启动内核时因路径不存在或越界而失败（界面自带语法检查因为跑在用户目录，还会误报通过）。脚本改为提取订阅里的 `proxies:` 节点以 `type: inline` 内联进「组合配置」，仍完整保留前缀、倍率信息过滤与双出口网卡绑定，0ms 离线加载且彻底免疫服务沙盒限制。
-- **为什么 Google 全系与 `challenges.cloudflare.com` 全部进 AI 组**：Gemini、AI Studio、Antigravity、第三方 AI 网站的 Google 快捷登录以及 Cloudflare Turnstile 过盾验证都会校验请求出口 IP 的一致性。Google 还按整个账号判断地区，且上游规则把部分国内能连的 Google 域名放进了直连（带着 Cookie 会暴露真实 IP）。把 Google 所有策略（域名、DNS 与 IP 段）和 `challenges.cloudflare.com` 统一锁进 AI 组，既保证所有 AI 服务、过盾验证和 Google 账号始终共用同一个干净出口，也让「其他」组可以自由选香港等低延迟低倍率节点。
+- **规则与 Google 同出口**：
+  - **精准禁境外 QUIC**：结合内核 `QUIC` SNI 嗅探，仅拒绝境外与高风控服务的 HTTP/3（强制回退普通 HTTPS，连走国内 IP 的 Google QUIC 也一并拦下），**放行国内直连与局域网原生 QUIC**（不误伤腾讯会议、微信视频、B 站等）。
+  - **AI / Google / KYC / 验证码同出口**：Google 按整个账号判断地区，且第三方 AI 的 Google 登录与 Cloudflare Turnstile 等过盾验证都会校验出口 IP 一致性（上游规则还把部分国内可达的 Google 域名放进了直连，带 Cookie 会暴露真实 IP）。因此配置将 Google 全系（`GEOSITE` 全子分类、核心域名与 `GEOIP`）、`ai-core`（AI 本体 + Persona / SheerID / Onfido 等海外 KYC）、`ai-auth`（Turnstile / hCaptcha / Arkose 验证码、Apple ID、Stripe 与遥测）、MetaCubeX AI 列表及 Anthropic IP 段统一锁进 **AI 层**；同时用 `ai-exclude` 把 HuggingFace、Ollama、ComfyUI 等不锁地区的大体积模型源改送「其他」层省流量。其余按 Loyalsoldier 规则国内/局域网直连，境外与必应搜索走「其他」。
+- **为什么用 `type: inline` 内联订阅节点**：Clash Verge Rev 2.5.10+ 服务模式把运行配置拷进独立沙盒目录并开启 Mihomo `SAFE_PATHS` 校验，但不会拷入 `./profiles/*.yaml`，导致传统 `type: file` 引用订阅启动失败（界面语法检查因跑在用户目录还会误报通过）。脚本改为将订阅 `proxies:` 以 `type: inline` 内联进「组合配置」，完整保留前缀、信息节点过滤与双出口网卡绑定，离线 0ms 加载且彻底免疫沙盒限制。
 - **DNS**：用 fake-ip。走代理的域名由节点在远端解析，所以 AI 域名的解析也是从 AI 节点发出的。Clash 自己要查的部分：国内域名直连阿里 / 腾讯的加密 DNS，其余经 DNS 层节点查 Cloudflare / Google。DNS 只监听本机。
 - **时区**：设成和 AI 节点所在地一致，并开启自动对时。
 - **「安全直连」配置（不挂代理时防泄露）**：脚本会同时生成一份本地「安全直连」配置。离开校园网、热点关闭或不想消耗代理流量时，**不要切到 Clash Verge 首页的「直连（Direct）」模式**（Mihomo 的 Direct 模式会跳过所有规则，导致浏览器后台请求带着 Cookie 用真实 IP 连上 Google / AI）；保持首页为「规则」模式并开着 TUN，到「订阅」页点一下「安全直连」，即可在 DNS 与连接两层把 AI 本体、海外 KYC（Persona / SheerID 等）、Google 全系和必应 Copilot 接口直接 `REJECT`，同时**放行国内必应搜索（`cn.bing.com`）以及日常网站的验证码 / Apple ID / Stripe**（配过双出口时也会自动在两块网卡间无感切换）。要用代理时再点回「组合配置」。
@@ -94,7 +95,7 @@ flowchart LR
 - `verge.yaml`：关 DNS 覆写、关系统代理。
 - 全局扩展覆写配置（`Merge.yaml`）：重写（仅在 `all` 双出口下写全局 `interface-name`；`split` 模式不在全局覆写里锁死网卡）。
 - 「组合配置」与「安全直连」：新建或更新，并将「组合配置」设为当前配置。
-- 系统：时区和自动对时，并**关闭物理网卡的 IPv6**（单出口与双出口都会关：Clash 配了 `ipv6: false` 时 TUN 不接管 `::/0`，物理网卡留着 IPv6 会导致流量绕过 Clash，一边撞墙超时卡顿、一边暴露真实地区）；Linux 还会设置宽松反向路径校验 `rp_filter=2` 并在 `firewalld` 中放行 TUN 网卡；选了双出口时，再调整网卡跃点数（或网络服务顺序）。
+- 系统：设时区与自动对时，**关闭物理网卡 IPv6**（`ipv6: false` 下 TUN 不接管 `::/0`，物理网卡留着 IPv6 会绕过 Clash 撞墙卡顿并泄露真实地区），选了双出口时调整网卡跃点数或网络服务顺序（各系统细节与恢复命令见下）。
 
 改之前会全部备份到 Clash Verge 配置目录下的 `setup-backup-时间` 文件夹，把里面的文件拷回去就能恢复。脚本不会禁用网卡，不碰订阅链接，也不替你选 AI 节点。
 
@@ -218,10 +219,9 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
    w32tm /resync
    ```
 
-2. **Clash Verge 设置**：
-   - TUN 设置里打开 Auto Route 和 Strict Route，DNS 劫持保留 `any:53` 并补上 `tcp://any:53`（macOS / Linux 上建议把 TUN Stack 设为 `mixed`）；仅在双出口 `all` 模式下关掉 Auto Detect Interface（`split` 模式保持开启）。
-   - Clash 设置里关掉 IPv6 和 DNS 覆写，并在操作系统里关掉活动物理网卡的 IPv6（Windows：`Disable-NetAdapterBinding -Name '网卡名' -ComponentID ms_tcpip6`；macOS：`sudo networksetup -setv6off 'Wi-Fi'`；Linux Fedora 另需 `sudo sysctl -w net.ipv4.conf.all.rp_filter=2` 并在 `firewalld` 的 `trusted` 区域放行 `Mihomo`）。
-   - 首页关掉系统代理。
+2. **Clash Verge 与系统网络设置**：
+   - TUN 打开 Auto Route 与 Strict Route，DNS 劫持设为 `any:53` + `tcp://any:53`（macOS / Linux 的 TUN Stack 设为 `mixed`）；仅双出口 `all` 模式关掉 Auto Detect Interface。
+   - 关掉 Clash 的 IPv6、DNS 覆写与首页「系统代理」，并按上文各系统说明关闭活动物理网卡的 IPv6（Linux 另需设 `rp_filter=2` 及放行 `firewalld` 的 `Mihomo` 接口）。
    - 全局扩展覆写配置（`profiles\Merge.yaml`）改成：
 
      ```yaml
@@ -237,10 +237,10 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
 
    改好后在订阅页 → New → Local 导入它，并点一下启用。需要不挂代理的安全直连模式时，再把 [`Safe-Direct.template.yaml`](Safe-Direct.template.yaml) 另存为 `Safe-Direct.yaml` 一并导入备用。
 4. **选节点、开 TUN**：和快速开始第 3 步一样。
-5. **双出口**（可选）：
-   - all 模式：关掉 TUN 的 Auto Detect Interface，并在全局扩展覆写配置里加一行 `interface-name: Clash 出口的网卡名`。
-   - split 模式：保持 Auto Detect Interface 开启，**不要**在全局扩展覆写配置里写 `interface-name`；在组合配置里加 `直连-默认` / `直连-备用` 两个 `type: direct` 节点和「直连」`fallback` 组（加 `lazy: false` 与纯 IP 探测 `url: 'https://223.5.5.5/resolve?name=qq.com&type=A'` + `expected-status: 200`，把规则里的 `DIRECT` 改成 `直连`，国内 DoH 加 `#直连`、`proxy-server-nameserver` 加 `#直连-备用`），并在每个节点来源的 `override` 下面各加一行 `interface-name: Clash 出口的网卡名`。
-   - 两种模式都要把 DNS 规则表里的 `'rule-set:loyal-private'` 改成直连那一侧网卡的局域网 DNS（`split` 模式写成 `'局域网DNS#直连'` 并保留国内 DoH 兜底），并设好跃点数、关掉物理网卡的 IPv6：
+5. **双出口**（可选，原理见上文[双出口](#双出口可选)）：
+   - `all` 模式：关掉 TUN 的 Auto Detect Interface，在 `Merge.yaml` 加 `interface-name: Clash 出口的网卡名`。
+   - `split` 模式：保持 Auto Detect Interface 开启（不在 `Merge.yaml` 写 `interface-name`）；在组合配置加 `直连-默认` / `直连-备用` 两个 `direct` 节点和「直连」`fallback` 组（设 `lazy: false`、`url: 'https://223.5.5.5/resolve?name=qq.com&type=A'`、`expected-status: 200`），将规则中的 `DIRECT` 改为 `直连`、国内 DoH 加 `#直连`、`proxy-server-nameserver` 加 `#直连-备用`，并在各 `proxy-providers` 的 `override` 下加 `interface-name: Clash 出口的网卡名`。
+   - 将 DNS 规则表里的 `'rule-set:loyal-private'`（及 `'geosite:private'`）改为直连侧局域网 DNS（`split` 模式加 `#直连`）并保留国内 DoH 兜底，最后设置网卡跃点数并关闭 IPv6：
 
      ```powershell
      Set-NetIPInterface -InterfaceAlias '默认出口网卡名' -AutomaticMetric Disabled -InterfaceMetric 1
