@@ -81,6 +81,7 @@ jobs:
           /tmp/verge-mihomo -t -d "$SANDBOX" -f Safe-Direct.template.yaml
 
           bash setup-clash-ai.sh --dry-run --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
+          bash setup-clash-ai.sh --dry-run --game-accel --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
           bash setup-clash-ai.sh --skip-system --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
           bash setup-clash-ai.sh --update-nodes --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo
           rm -rf "$SANDBOX"

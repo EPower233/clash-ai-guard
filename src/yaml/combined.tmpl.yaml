@@ -30,7 +30,7 @@ proxy-groups:
   - name: 广告拦截
     type: select
     proxies: {{AD_PROXIES}}
-  # 全局模式（Clash Verge 首页切到「全局」）用这个组：默认跟「其他」层走，选 AI 就一切走 AI 节点。
+{{GAME_GROUP}}  # 全局模式（Clash Verge 首页切到「全局」）用这个组：默认跟「其他」层走，选 AI 就一切走 AI 节点。
   - name: GLOBAL
     type: select
     proxies: [其他, AI]
@@ -159,7 +159,15 @@ rules:
   - IP-CIDR,160.79.104.0/21,AI,no-resolve
   - IP-CIDR6,2607:6bc0::/32,AI,no-resolve
   - IP-ASN,399358,AI,no-resolve
-  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
+  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+  - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
+  - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
+  - PROCESS-NAME,uu.exe,{{DIRECT_TARGET}}
+  - PROCESS-NAME,uupersistent.exe,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,leigod.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,nn.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,uu.163.com,{{DIRECT_TARGET}}
+{{GAME_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,{{DIRECT_TARGET}}
   - GEOSITE,private,{{DIRECT_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -210,6 +218,9 @@ dns:
     'rule-set:loyal-private': [{{PRIVATE_DNS}}]
     'geosite:private': [{{PRIVATE_DNS}}]
     # 3. 国内域名 → 国内加密 DNS 直连
+    '+.leigod.com': {{DIRECT_DNS}}
+    '+.nn.com': {{DIRECT_DNS}}
+    '+.uu.163.com': {{DIRECT_DNS}}
     'rule-set:loyal-direct': {{DIRECT_DNS}}
 
 {{SHARED_SNIFFER}}

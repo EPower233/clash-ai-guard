@@ -357,7 +357,7 @@ main() {
     set_top_key ipv6 false
     set_tun_key stack mixed
     set_tun_key auto-route true
-    set_tun_key strict-route true
+    if (( GAME_ACCEL )); then set_tun_key strict-route false; else set_tun_key strict-route true; fi
     set_tun_list dns-hijack any:53 'tcp://any:53'
     if [[ $DUAL_EXIT == all ]]; then set_tun_key auto-detect-interface false; else set_tun_key auto-detect-interface true; fi
     save_lines "$VERGE_DIR/config.yaml" || die '写 config.yaml 失败。'

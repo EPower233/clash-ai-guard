@@ -12,6 +12,7 @@
     -Subscriptions 'all' -AiKeywords ';GPT' -TimeZone 'Singapore Standard Time' -AdBlock off -DualExit no -RestartClash -Yes
 
   其他参数：
+    -GameAccel     兼容雷神 / UU 等内核驱动网游加速器：将 TUN strict-route 设为 false（消除 WFP 抢流导致的 Permission denied: getsockopt），并启用「游戏防串流」策略组防漏钩掉进共享机场节点被封号
     -RestartClash  由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
     -SkipSystem    只改 Clash，不动时区、对时和网卡
     -ClashDir      Clash Verge 配置目录不在默认位置时（例如便携版）用它指定
@@ -38,6 +39,7 @@ param(
     [Alias('WifiAdapter')][string]$ClashAdapter,                 # Clash 出口：all 时开 TUN 一切走它；split 时只有节点连接走它
     [Alias('HotspotGateway')][string]$LanDns,                    # 双出口时，局域网域名用的 DNS
     [string]$ClashDir,       # Clash Verge 配置目录不在默认位置时（例如便携版）用它指定
+    [switch]$GameAccel,      # 兼容雷神 / UU 等 WFP 驱动网游加速器：strict-route 设为 false 并启用「游戏防串流」兜底
     [switch]$RestartClash,   # 由脚本退出 Clash Verge，改完再自动打开
     [switch]$SkipSystem,     # 只改 Clash，不动时区、对时和网卡
     [switch]$Yes
@@ -495,8 +497,22 @@ function Invoke-Verify {
             elseif ($mVal -eq 'global') { Mark '提醒' 'Clash 运行模式' '当前处于「全局（global）」模式，国内网站也会走代理；日常建议保持「规则（rule）」模式' }
             else { Mark '通过' 'Clash 运行模式' "$mVal（规则模式）" }
         }
-        if ($cfgText -match '(?m)^  stack:\s*(\S+)' -and $Matches[1] -notin 'system', 'gvisor', 'mixed') {
-            Mark '失败' 'TUN 协议栈合法' "当前是 $($Matches[1])（非法值，会导致 TUN 启动失败），请改为 mixed 或 gvisor"
+        if ($cfgText -match '(?m)^  stack:\s*(\S+)') {
+            $stVal = $Matches[1].Trim("'").Trim('"')
+            if ($stVal -notin 'system', 'gvisor', 'mixed') {
+                Mark '失败' 'TUN 协议栈合法' "当前是 $stVal（非法值，会导致 TUN 启动失败），请重新运行脚本改为 mixed"
+            } elseif ($stVal -eq 'gvisor') {
+                Mark '提醒' 'Windows TUN 协议栈' '当前是 gvisor；Windows 上建议改用 mixed 以提升吞吐并正常匹配进程名规则，重新运行脚本可自动切换'
+            } else {
+                Mark '通过' 'Windows TUN 协议栈' $stVal
+            }
+        }
+        $strictTrue = ($cfgText -match '(?m)^  strict-route:\s*true\b')
+        $accelRunning = @(Get-Process -Name 'leishenSdk', 'leigod', 'uu', 'uupersistent' -ErrorAction SilentlyContinue)
+        $wfpDrv = Get-Service -Name 'nfwfp' -ErrorAction SilentlyContinue
+        $gameAccelCfg = (Test-Path (Join-Path $VergeDir 'profiles\Merge.yaml')) -and ((Read-Text (Join-Path $VergeDir 'profiles\Merge.yaml')) -match '(?m)^# setup-clash-ai game-accel:\s*true\b')
+        if ($strictTrue -and ($accelRunning.Count -gt 0 -or ($wfpDrv -and $wfpDrv.Status -eq 'Running') -or $gameAccelCfg)) {
+            Mark '提醒' '网游加速器与 TUN strict-route 冲突' '检测到加速器（或已启用游戏兼容配置）且 strict-route 为 true：WFP 内核过滤互掐会导致联机报 Permission denied: getsockopt，建议加 -GameAccel 重跑脚本将 strict-route 设为 false'
         }
         if ($cfgText -match 'tcp://any:53') {
             Mark '通过' 'TUN DNS 劫持含 TCP 53' 'any:53 + tcp://any:53'
@@ -773,10 +789,17 @@ try {
         $directDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $privateDns = "'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
     }
+    if ($GameAccel) {
+        $gameGroup = "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。`n  - name: 游戏防串流`n    type: select`n    proxies: [REJECT, $directTarget]`n"
+        $gameRules = "  # 游戏防串流：加速器漏钩或忘开时拦下游戏连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。`n  - DST-PORT,25565,游戏防串流`n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流`n"
+    } else {
+        $gameGroup = ''
+        $gameRules = ''
+    }
     function Expand-Shared([string]$t) {
         return $t.Replace('{{SHARED_AI_CORE}}', $SharedRulesAndDns.AiCore.TrimEnd()).Replace('{{SHARED_AI_EXCLUDE}}', $SharedRulesAndDns.AiExclude.TrimEnd()).Replace('{{SHARED_FAKE_IP_FILTER}}', $SharedRulesAndDns.FakeIpFilter.TrimEnd()).Replace('{{SHARED_SNIFFER}}', $SharedRulesAndDns.Sniffer.TrimEnd())
     }
-    $profileText = (Expand-Shared $Template).Replace('{{SPLIT_PROXIES}}', $splitProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{PRIVATE_DNS}}', $privateDns) + "`n"
+    $profileText = (Expand-Shared $Template).Replace('{{SPLIT_PROXIES}}', $splitProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{GAME_RULES}}', $gameRules).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{PRIVATE_DNS}}', $privateDns) + "`n"
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     if ($DualExit -ne 'no') {
@@ -936,9 +959,9 @@ try {
     }
     Set-TopKey $cfg 'mode' 'rule'
     Set-TopKey $cfg 'ipv6' 'false'
-    if (($cfg -join "`n") -match '(?m)^  stack:\s*(\S+)' -and $Matches[1] -notin 'system', 'gvisor', 'mixed') { Set-TunKey $cfg 'stack' 'gvisor' }
+    Set-TunKey $cfg 'stack' 'mixed'
     Set-TunKey $cfg 'auto-route' 'true'
-    Set-TunKey $cfg 'strict-route' 'true'
+    Set-TunKey $cfg 'strict-route' $(if ($GameAccel) { 'false' } else { 'true' })
     Set-TunList $cfg 'dns-hijack' @('any:53', 'tcp://any:53')
     Set-TunKey $cfg 'auto-detect-interface' $(if ($DualExit -eq 'all') { 'false' } else { 'true' })
     Write-Text $cfgPath (($cfg -join "`n") + "`n")
@@ -956,6 +979,7 @@ try {
         Say "注意：原来的全局扩展覆写配置里有别的内容，已备份到 $backup\profiles，需要的话手动合并回去。" 'Yellow'
     }
     $merge = "# 由 Setup-ClashAI.ps1 生成（原文件已备份）`nprofile:`n  store-selected: true`n  store-fake-ip: true`n"
+    if ($GameAccel) { $merge += "# setup-clash-ai game-accel: true`n" }
     if ($DualExit -ne 'no') { $merge += "# 双出口的设置（-Verify 读这一行，别改）`n# setup-clash-ai dual-exit: mode=$DualExit; clash=$ClashAdapter; default=$DefaultAdapter`n" }
     if ($DualExit -eq 'all') { $merge += "# 双出口 all：Clash 的所有出站都从这块网卡出去`ninterface-name: $ClashAdapter`n" }
     Write-Text "$VergeDir\profiles\Merge.yaml" $merge
@@ -1037,6 +1061,9 @@ try {
     Say '     日后在 Clash Verge 更新了机场订阅时，运行  powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -UpdateNodes  即可同步新节点。'
     Say "  然后运行  powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -Verify  检查。"
     Say "  浏览器也要关掉 HTTP/3（chrome://flags/#enable-quic → Disabled）和安全 DNS，不然会出现切任何节点都卡或绕过分流。" 'Yellow'
+    if ($GameAccel -and ([Environment]::GetEnvironmentVariable('JAVA_TOOL_OPTIONS', 'User') -notmatch 'preferIPv4Stack=true')) {
+        Say "  游戏加速提示：若用雷神等仅监听本地 IPv4 端口的加速器玩 Minecraft（Java 17+ / Lunar Client），如遇连接异常可设用户环境变量 JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true 后重启启动器。" 'Yellow'
+    }
     Say "  恢复原样：退出 Clash Verge，把 $backup 里的文件拷回 $VergeDir（网卡原来的跃点数和 IPv6 设置记在同目录的两个 json 里；恢复 IPv6 用 Enable-NetAdapterBinding -Name '网卡名' -ComponentID ms_tcpip6）。"
     Pause-End
 } catch {

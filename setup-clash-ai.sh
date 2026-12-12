@@ -11,6 +11,7 @@
 #   bash setup-clash-ai.sh --subscriptions all --ai-keywords ';GPT' --timezone Asia/Singapore --adblock off --dual-exit no --yes
 # 其他参数：
 #   --dual-exit no|all|split  双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址
+#   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组防漏钩封号
 #   --restart-clash           由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
 #   --clash-dir 目录          Clash Verge 配置目录不在默认位置时
 #   --mihomo 路径             内核不在 /usr/bin/verge-mihomo 时
@@ -38,7 +39,7 @@ VERIFY_UA='Mozilla/5.0 (X11; Linux x86_64) Chrome/130 Safari/537.36'
 DEFAULT_VERGE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/io.github.clash-verge-rev.clash-verge-rev"
 
 # ───────────── 参数 ─────────────
-DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0
+DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
 SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
 DEFAULT_IF='' CLASH_IF='' LAN_DNS='' CLASH_DIR='' MIHOMO=''
 SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0
@@ -53,6 +54,7 @@ while (( $# )); do
         --verify) VERIFY=1 ;;
         --update-nodes) UPDATE_NODES=1 ;;
         --skip-system) SKIP_SYSTEM=1 ;;
+        --game-accel) GAME_ACCEL=1 ;;
         --restart-clash) RESTART_CLASH=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -568,6 +570,11 @@ verify_common_configs_and_env() {
                 mark 失败 '双出口 all 已关闭自动探测出口' 'all 模式下 auto-detect-interface 需要为 false，请到 TUN 设置关闭「自动选择流量出口接口」'
             fi
         fi
+        if [[ -f $VERGE_DIR/profiles/Merge.yaml ]] && grep -Eq '^# setup-clash-ai game-accel:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/profiles/Merge.yaml" 2>/dev/null; then
+            if grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
+                mark 提醒 '网游加速器与 TUN strict-route 冲突' '已启用游戏加速器兼容配置但 config.yaml 的 strict-route 仍为 true，建议加 --game-accel 重跑脚本或改为 false'
+            fi
+        fi
     fi
     if [[ -f $VERGE_DIR/verge.yaml ]]; then
         if grep -Eq '^enable_dns_settings:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/verge.yaml" 2>/dev/null; then
@@ -835,6 +842,16 @@ IFS= read -r -d '' SHARED_FAKE_IP_FILTER <<'YAML' || true
     - 'stun.*.*.*'
     # QQ 快捷登录：必须解析到 127.0.0.1
     - 'localhost.ptlogin2.qq.com'
+    # 网游加速器（雷神 / UU 等 WFP 进程驱动）与 Minecraft 正版联机：驱动靠真实目标 IP 识别接管，拿 198.18.x.x 假 IP 会漏钩掉进代理
+    - '+.leigod.com'
+    - '+.nn.com'
+    - '+.uu.163.com'
+    - '+.hypixel.net'
+    - '+.mojang.com'
+    - '+.minecraft.net'
+    - '+.minecraftservices.com'
+    - '*.xboxlive.com'
+    - '+.lunarclientprod.com'
 YAML
 SHARED_FAKE_IP_FILTER=${SHARED_FAKE_IP_FILTER%$'\n'}
 
@@ -903,7 +920,7 @@ proxy-groups:
   - name: 广告拦截
     type: select
     proxies: {{AD_PROXIES}}
-  # 全局模式（Clash Verge 首页切到「全局」）用这个组：默认跟「其他」层走，选 AI 就一切走 AI 节点。
+{{GAME_GROUP}}  # 全局模式（Clash Verge 首页切到「全局」）用这个组：默认跟「其他」层走，选 AI 就一切走 AI 节点。
   - name: GLOBAL
     type: select
     proxies: [其他, AI]
@@ -1032,7 +1049,15 @@ rules:
   - IP-CIDR,160.79.104.0/21,AI,no-resolve
   - IP-CIDR6,2607:6bc0::/32,AI,no-resolve
   - IP-ASN,399358,AI,no-resolve
-  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
+  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+  - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
+  - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
+  - PROCESS-NAME,uu.exe,{{DIRECT_TARGET}}
+  - PROCESS-NAME,uupersistent.exe,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,leigod.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,nn.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,uu.163.com,{{DIRECT_TARGET}}
+{{GAME_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,{{DIRECT_TARGET}}
   - GEOSITE,private,{{DIRECT_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -1083,6 +1108,9 @@ dns:
     'rule-set:loyal-private': [{{PRIVATE_DNS}}]
     'geosite:private': [{{PRIVATE_DNS}}]
     # 3. 国内域名 → 国内加密 DNS 直连
+    '+.leigod.com': {{DIRECT_DNS}}
+    '+.nn.com': {{DIRECT_DNS}}
+    '+.uu.163.com': {{DIRECT_DNS}}
     'rule-set:loyal-direct': {{DIRECT_DNS}}
 
 {{SHARED_SNIFFER}}
@@ -1287,7 +1315,7 @@ select_subscriptions_and_ai() {
 
 build_and_validate_profiles() {
     local i p k prov='' payload block use private_dns ad_proxies bind='' ai_filter ai_exclude
-    local split_proxies='' split_group='' direct_target='DIRECT'
+    local split_proxies='' split_group='' game_group='' game_rules='' direct_target='DIRECT'
     local proxy_dns="['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
     local direct_dns="['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
     local -a quoted=()
@@ -1316,6 +1344,10 @@ build_and_validate_profiles() {
     else
         private_dns="'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
     fi
+    if (( GAME_ACCEL )); then
+        printf -v game_group "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。\n  - name: 游戏防串流\n    type: select\n    proxies: [REJECT, %s]\n" "$direct_target"
+        printf -v game_rules "  # 游戏防串流：加速器漏钩或忘开时拦下游戏连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。\n  - DST-PORT,25565,游戏防串流\n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流\n"
+    fi
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{SPLIT_PROXIES}}' "$split_proxies"; PROFILE_TEXT=$REPLY_STR
@@ -1324,8 +1356,10 @@ build_and_validate_profiles() {
     replace_tok "$PROFILE_TEXT" '{{AI_FILTER}}' "$ai_filter"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{AI_EXCLUDE}}' "$ai_exclude"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{AD_PROXIES}}' "$ad_proxies"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{GAME_GROUP}}' "$game_group"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{SPLIT_GROUP}}' "$split_group"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_TARGET}}' "$direct_target"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{GAME_RULES}}' "$game_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PROXY_DNS}}' "$proxy_dns"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_DNS}}' "$direct_dns"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PRIVATE_DNS}}' "$private_dns"; PROFILE_TEXT=$REPLY_STR
@@ -1428,6 +1462,7 @@ write_verge_and_profiles() {
     fi
     {
         printf '# 由 %s 生成（原文件已备份）\nprofile:\n  store-selected: true\n  store-fake-ip: true\n' "$SCRIPT_NAME"
+        if (( GAME_ACCEL )); then printf '# setup-clash-ai game-accel: true\n'; fi
         if [[ $DUAL_EXIT != no ]]; then printf '# 双出口的设置（--verify 读这一行，别改）\n# setup-clash-ai dual-exit: mode=%s; clash=%s; default=%s\n' "$DUAL_EXIT" "$CLASH_IF" "$DEFAULT_IF"; fi
         if [[ $DUAL_EXIT == all ]]; then printf '# 双出口 all：Clash 的所有出站都从这块网卡出去\ninterface-name: %s\n' "$CLASH_IF"; fi
     } > "$merge_path" || die '写全局扩展覆写配置失败。'
@@ -1986,7 +2021,7 @@ main() {
     set_tun_key device Mihomo
     set_tun_key stack mixed
     set_tun_key auto-route true
-    set_tun_key strict-route true
+    if (( GAME_ACCEL )); then set_tun_key strict-route false; else set_tun_key strict-route true; fi
     set_tun_list dns-hijack any:53 'tcp://any:53'
     if [[ $DUAL_EXIT == all ]]; then set_tun_key auto-detect-interface false; else set_tun_key auto-detect-interface true; fi
     save_lines "$VERGE_DIR/config.yaml" || die '写 config.yaml 失败。'

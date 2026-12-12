@@ -52,3 +52,13 @@
     - 'stun.*.*.*'
     # QQ 快捷登录：必须解析到 127.0.0.1
     - 'localhost.ptlogin2.qq.com'
+    # 网游加速器（雷神 / UU 等 WFP 进程驱动）与 Minecraft 正版联机：驱动靠真实目标 IP 识别接管，拿 198.18.x.x 假 IP 会漏钩掉进代理
+    - '+.leigod.com'
+    - '+.nn.com'
+    - '+.uu.163.com'
+    - '+.hypixel.net'
+    - '+.mojang.com'
+    - '+.minecraft.net'
+    - '+.minecraftservices.com'
+    - '*.xboxlive.com'
+    - '+.lunarclientprod.com'
