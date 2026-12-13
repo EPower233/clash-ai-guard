@@ -1,6 +1,6 @@
-# Clash Verge AI 分流配置
+# Clash AI Guard：全设备 AI 防封控与防泄露分流方案
 
-给 Windows / macOS / Linux 上的 Clash Verge Rev 用的一键配置：**AI 服务固定走你选的节点，国内直连，其余走代理**。订阅只当节点来源，改不了你的规则和 DNS。
+给桌面端 **Clash Verge Rev**（Windows / macOS / Linux）与手机端 **Clash Mi / FlClash / Shadowrocket** 用的一键防封控分流配置：**高风控 AI（Claude / Gemini / ChatGPT）与海外 KYC 严格锁死指定出口（支持链式代理独享落地 IP、断链即断流防漏），国内与网游加速器直连，其余日常走代理**。订阅只当节点来源，改不了你的规则和 DNS。
 
 ## 快速开始
 
