@@ -52,7 +52,10 @@ proxy-providers:
       # - { name: 示例节点, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: xxx }
 
 proxy-groups:
-  # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，首项 REJECT 防漏
+  # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，并可单独建 Claude 锁死组（含 REJECT 防漏）
+  # - name: Claude
+  #   type: select
+  #   proxies: [自建落地, REJECT]
   # - name: 链式前置
   #   type: select
   #   proxies: [REJECT]
@@ -90,7 +93,41 @@ proxy-groups:
     use: [订阅A, 订阅B]
 
 rule-providers:
-  # AI 本体与海外专属身份核验（KYC）：挂代理时走 AI 保证同出口 IP；切「安全直连」时直接 REJECT 防泄露。
+  # Claude / Anthropic 本体与 Persona KYC：配了独立 Claude 链式组时锁死走独享落地 IP（否则跟 AI 组走）；切「安全直连」时直接 REJECT 防泄露。
+  claude-core:
+    type: inline
+    behavior: classical
+    payload:
+      # Claude / Anthropic 全系主域、API、Code、MCP 与 Artifacts 沙盒
+      - DOMAIN-SUFFIX,anthropic.com
+      - DOMAIN-SUFFIX,anthropic.io
+      - DOMAIN-SUFFIX,anthropic.team
+      - DOMAIN-SUFFIX,claude.ai
+      - DOMAIN-SUFFIX,claude.com
+      - DOMAIN-SUFFIX,clau.de
+      - DOMAIN-SUFFIX,claude.codes
+      - DOMAIN-SUFFIX,claude.app
+      - DOMAIN-SUFFIX,claude.dev
+      - DOMAIN-SUFFIX,claude.new
+      - DOMAIN-SUFFIX,claude.site
+      - DOMAIN-SUFFIX,claudeacademy.com
+      - DOMAIN-SUFFIX,chatbotclaude.com
+      - DOMAIN-SUFFIX,claudepages.dev
+      - DOMAIN-SUFFIX,claudestudio.com
+      - DOMAIN-SUFFIX,claudemcpclient.com
+      - DOMAIN-SUFFIX,claudemcpcontent.com
+      - DOMAIN-SUFFIX,claudeusercontent.com
+      - DOMAIN,servd-anthropic-website.b-cdn.net
+      - DOMAIN,anthropic.com.cdn.cloudflare.net
+      - DOMAIN,anthropic.auth0.com
+      - DOMAIN,anthropic-com.ghost.io
+      # Claude / OpenAI 官方实名与人脸核验（Persona KYC）
+      - DOMAIN-SUFFIX,withpersona.com
+      - DOMAIN-SUFFIX,withpersona-cdn.com
+      - DOMAIN-SUFFIX,persona.com
+      - DOMAIN-SUFFIX,personacdn.com
+      - DOMAIN-SUFFIX,persona-cdn.com
+  # Google 全系与其他 AI 本体及资格核验：挂代理时走 AI 保证同出口 IP；切「安全直连」时直接 REJECT 防泄露。
   ai-core:
     type: inline
     behavior: classical
@@ -114,35 +151,7 @@ rule-providers:
       - DOMAIN-SUFFIX,g.co
       - DOMAIN-SUFFIX,goo.gl
       - DOMAIN-SUFFIX,deepmind.com
-      # Claude / Anthropic
-      - DOMAIN-SUFFIX,anthropic.com
-      - DOMAIN-SUFFIX,anthropic.io
-      - DOMAIN-SUFFIX,anthropic.team
-      - DOMAIN-SUFFIX,claude.ai
-      - DOMAIN-SUFFIX,claude.com
-      - DOMAIN-SUFFIX,clau.de
-      - DOMAIN-SUFFIX,claude.codes
-      - DOMAIN-SUFFIX,claude.app
-      - DOMAIN-SUFFIX,claude.dev
-      - DOMAIN-SUFFIX,claude.new
-      - DOMAIN-SUFFIX,claude.site
-      - DOMAIN-SUFFIX,claudeacademy.com
-      - DOMAIN-SUFFIX,chatbotclaude.com
-      - DOMAIN-SUFFIX,claudepages.dev
-      - DOMAIN-SUFFIX,claudestudio.com
-      - DOMAIN-SUFFIX,claudemcpclient.com
-      - DOMAIN-SUFFIX,claudemcpcontent.com
-      - DOMAIN-SUFFIX,claudeusercontent.com
-      - DOMAIN,servd-anthropic-website.b-cdn.net
-      - DOMAIN,anthropic.com.cdn.cloudflare.net
-      - DOMAIN,anthropic.auth0.com
-      - DOMAIN,anthropic-com.ghost.io
-      # AI 身份与资格核验（KYC：Claude / OpenAI 用的 Persona、Gemini 等用的 SheerID，以及常见海外证件核验）
-      - DOMAIN-SUFFIX,withpersona.com
-      - DOMAIN-SUFFIX,withpersona-cdn.com
-      - DOMAIN-SUFFIX,persona.com
-      - DOMAIN-SUFFIX,personacdn.com
-      - DOMAIN-SUFFIX,persona-cdn.com
+      # 其他海外身份与学生资格核验（Gemini 等用的 SheerID，以及常见海外证件核验）
       - DOMAIN-SUFFIX,sheerid.com
       - DOMAIN-SUFFIX,onfido.com
       - DOMAIN-SUFFIX,veriff.com
@@ -272,7 +281,13 @@ rule-providers:
 rules:
   # 境外与高风控服务（Cloudflare 验证 / Google 全系 / AI / KYC / 必应 / 代理列表）禁掉 HTTP/3（QUIC），强制改用普通 HTTPS（配合下方 QUIC 嗅探，走国内 IP 的 Google QUIC 也会被拦下）；国内直连应用正常放行 QUIC。
   # 注意：TUN 对 UDP 的 REJECT 不会回 ICMP 拒绝包，浏览器访问境外网站前仍建议顺手关掉 QUIC，避免首包等待回退。
-  - AND,((NETWORK,UDP),(DST-PORT,443),(OR,((GEOSITE,google),(GEOSITE,youtube),(GEOSITE,google-cn),(GEOSITE,googlefcm),(GEOSITE,google-gemini),(GEOSITE,google-deepmind),(GEOIP,google,no-resolve),(RULE-SET,ai-core),(RULE-SET,ai-auth),(GEOSITE,anthropic),(RULE-SET,ai-list),(GEOSITE,category-ai-!cn),(IP-CIDR,160.79.104.0/21,no-resolve),(IP-CIDR6,2607:6bc0::/32,no-resolve),(IP-ASN,399358,no-resolve),(DOMAIN-SUFFIX,bing.com),(RULE-SET,loyal-proxy)))),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(OR,((GEOSITE,google),(GEOSITE,youtube),(GEOSITE,google-cn),(GEOSITE,googlefcm),(GEOSITE,google-gemini),(GEOSITE,google-deepmind),(GEOIP,google,no-resolve),(RULE-SET,claude-core),(RULE-SET,ai-core),(RULE-SET,ai-auth),(GEOSITE,anthropic),(RULE-SET,ai-list),(GEOSITE,category-ai-!cn),(IP-CIDR,160.79.104.0/21,no-resolve),(IP-CIDR6,2607:6bc0::/32,no-resolve),(IP-ASN,399358,no-resolve),(DOMAIN-SUFFIX,bing.com),(RULE-SET,loyal-proxy)))),REJECT
+  # Claude 全链路与配套验证码/支付：配了独立 Claude 链式组时最高优先级锁死走独享落地（否则走 AI 组）。
+  - RULE-SET,claude-core,AI
+  - GEOSITE,anthropic,AI
+  - IP-CIDR,160.79.104.0/21,AI,no-resolve
+  - IP-CIDR6,2607:6bc0::/32,AI,no-resolve
+  - IP-ASN,399358,AI,no-resolve
   # Google 所有策略全部走 AI 组：包括 Gemini、AI Studio、Antigravity、YouTube 和 Google 登录，
   # 保证 Google 账号 Cookie 与所有 AI 服务始终从同一个支持 AI 的出口出去（同时防止上游把国内可达的 Google 域名放进直连暴露真实 IP）。
   - GEOSITE,google,AI
@@ -284,16 +299,12 @@ rules:
   # AI 层：自己写的 AI + KYC 清单与配套验证清单最先匹配，不依赖上游。
   - RULE-SET,ai-core,AI
   - RULE-SET,ai-auth,AI
-  - GEOSITE,anthropic,AI
   # 上游 AI 列表里收得太宽的项与模型仓库送去「其他」，其余进 AI 层（带内置 geosite 离线兜底，防首次启动规则集未下好时漏出）。
   - RULE-SET,ai-exclude,其他
   - RULE-SET,ai-list,AI
   - GEOSITE,category-ai-!cn,AI
-  # Google 与 Anthropic 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
+  # Google 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
   - GEOIP,google,AI,no-resolve
-  - IP-CIDR,160.79.104.0/21,AI,no-resolve
-  - IP-CIDR6,2607:6bc0::/32,AI,no-resolve
-  - IP-ASN,399358,AI,no-resolve
   # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
   - PROCESS-NAME,leishenSdk.exe,DIRECT
   - PROCESS-NAME,leigod.exe,DIRECT
@@ -403,7 +414,10 @@ dns:
   # DNS 规则表（从上往下匹配）
   nameserver-policy:
     'rule-set:ai-exclude': ['https://1.1.1.1/dns-query#DNS', 'https://8.8.8.8/dns-query#DNS']
-    # 1. Google 全系、AI 本体、KYC、Cloudflare 验证码及配套登录验证 → AI 层节点
+    # 1. Claude 全系、Google 全系、其他 AI 本体、KYC、Cloudflare 验证码及配套登录验证 → 对应出口节点解析
+    'rule-set:claude-core': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
+    'geosite:anthropic': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
+    'rule-set:ai-auth': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:google': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:youtube': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:google-cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
@@ -411,8 +425,6 @@ dns:
     'geosite:google-gemini': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:google-deepmind': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'rule-set:ai-core': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
-    'rule-set:ai-auth': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
-    'geosite:anthropic': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     # 2. 局域网、私有域名 → 系统或局域网 DNS（带国内加密 DNS 兜底，避免 macOS TUN 下 system 解析器空列表报错）

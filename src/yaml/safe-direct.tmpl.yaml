@@ -18,6 +18,7 @@ profile:
     proxies: [{{SAFE_TARGET}}, REJECT]
 
 rule-providers:
+{{SHARED_CLAUDE_CORE}}
 {{SHARED_AI_CORE}}
 {{SHARED_AI_EXCLUDE}}
   ai-list:
@@ -57,6 +58,7 @@ rules:
   - GEOSITE,googlefcm,REJECT
   - GEOSITE,google-gemini,REJECT
   - GEOSITE,google-deepmind,REJECT
+  - RULE-SET,claude-core,REJECT
   - RULE-SET,ai-core,REJECT
   - GEOSITE,anthropic,REJECT
   - RULE-SET,ai-exclude,{{SAFE_TARGET}}
@@ -94,6 +96,7 @@ dns:
     'geosite:googlefcm': 'rcode://refused'
     'geosite:google-gemini': 'rcode://refused'
     'geosite:google-deepmind': 'rcode://refused'
+    'rule-set:claude-core': 'rcode://refused'
     'rule-set:ai-core': 'rcode://refused'
     'geosite:anthropic': 'rcode://refused'
     'rule-set:ai-list': 'rcode://refused'

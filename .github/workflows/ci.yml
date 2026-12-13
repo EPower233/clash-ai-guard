@@ -82,6 +82,13 @@ jobs:
 
           bash setup-clash-ai.sh --dry-run --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
           bash setup-clash-ai.sh --dry-run --game-accel --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
-          bash setup-clash-ai.sh --skip-system --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
-          bash setup-clash-ai.sh --update-nodes --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo
+
+          DUMMY_VMESS="vmess://$(printf '%s' '{"v":"2","ps":"test-chain-01","add":"203.0.113.10","port":"443","id":"00000000-0000-0000-0000-000000000000","aid":"0","scy":"auto","net":"ws","type":"none","host":"node.example.com","path":"/","tls":"tls","sni":"node.example.com"}' | base64 | tr -d '\n')"
+          bash setup-clash-ai.sh --skip-system --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --chain-nodes "$DUMMY_VMESS" --claude-group on --yes
+          bash setup-clash-ai.sh --skip-system --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --chain-nodes keep --claude-group on --yes
+          bash setup-clash-ai.sh --update-nodes --export-mobile "$SANDBOX/mobile-out" --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo
+          test -s "$SANDBOX/mobile-out/ClashMi-Mobile.yaml"
+          test -s "$SANDBOX/mobile-out/Shadowrocket-AI.conf"
+          test -s "$SANDBOX/mobile-out/Shadowrocket-ChainNodes.txt"
+          /tmp/verge-mihomo -t -d "$SANDBOX" -f "$SANDBOX/mobile-out/ClashMi-Mobile.yaml"
           rm -rf "$SANDBOX"
