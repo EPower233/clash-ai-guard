@@ -282,6 +282,9 @@ main() {
         [[ $LAN_DNS =~ $re_ip ]] || die "局域网 DNS「${LAN_DNS}」不是 IPv4 地址。"
     fi
 
+    # 6. 链式代理与独立 Claude 组
+    ask_and_resolve_chain_nodes
+
     # 系统设置里哪些要改：和现在一样的不动，一样都不用改就不要管理员密码
     local need_tz=0 need_ntp=0 need_v6=0 cur_ntp
     cur_ntp=$(current_ntp)
@@ -300,6 +303,9 @@ main() {
     [[ $DUAL_EXIT == all ]] && dual_text="all（开 TUN 时一切走 ${CLASH_IF}，关 TUN 走 ${DEFAULT_IF}；局域网 DNS ${LAN_DNS}）"
     [[ $DUAL_EXIT == split ]] && dual_text="split（直连走 ${DEFAULT_IF}，代理走 ${CLASH_IF}；局域网 DNS ${LAN_DNS}）"
     say "  时区：${TIMEZONE}；广告拦截默认：${ADBLOCK}；双出口：$dual_text"
+    if [[ -n $CHAIN_NAMES_PLAIN ]]; then
+        say "  链式代理：${CHAIN_NAMES_PLAIN}（经「链式前置」中转；独立 Claude 锁死组：$( (( ENABLE_CLAUDE_GROUP )) && echo 开启 || echo '关闭，并入 AI 组' )）"
+    fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
     else
         local -a sys_text=()

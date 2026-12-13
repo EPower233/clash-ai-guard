@@ -9,11 +9,11 @@ profile:
 
 {{BUILD_COMBINED_PROVIDERS}}
 proxy-groups:
-{{MANUAL_CHAIN_GROUP}}  # AI 层：第一项是「拒绝」，没选过或选中的节点消失时直接断开，不会悄悄换出口。
+{{CHAIN_GROUPS}}  # AI 层：第一项是「拒绝」，没选过或选中的节点消失时直接断开，不会悄悄换出口。
   # 只列支持 AI 的地区的节点；机场注明了哪些节点能用 AI 时，按机场的说明改 filter。
   - name: AI
     type: select
-    proxies: [REJECT]
+    proxies: {{AI_PROXIES}}
     use: {{USE}}
     filter: {{AI_FILTER}}
     exclude-filter: {{AI_EXCLUDE}}
@@ -37,7 +37,9 @@ proxy-groups:
     use: {{USE}}
 {{SPLIT_GROUP}}
 rule-providers:
-  # AI 本体与海外专属身份核验（KYC）：挂代理时走 AI 保证同出口 IP；切「安全直连」时直接 REJECT 防泄露。
+  # Claude / Anthropic 本体与 Persona KYC：配了独立 Claude 链式组时锁死走独享落地 IP（否则跟 AI 组走）；切「安全直连」时直接 REJECT 防泄露。
+{{SHARED_CLAUDE_CORE}}
+  # Google 全系与其他 AI 本体及资格核验：挂代理时走 AI 保证同出口 IP；切「安全直连」时直接 REJECT 防泄露。
 {{SHARED_AI_CORE}}
   # 通用验证码、Apple 登录、Stripe 支付与前端遥测：挂代理时跟着 AI 走（保证过盾/绑卡与 AI 页面同一出口 IP）；切「安全直连」时放行直连不误伤日常网站。
   ai-auth:
@@ -137,7 +139,13 @@ rule-providers:
 rules:
   # 境外与高风控服务（Cloudflare 验证 / Google 全系 / AI / KYC / 必应 / 代理列表）禁掉 HTTP/3（QUIC），强制改用普通 HTTPS（配合下方 QUIC 嗅探，走国内 IP 的 Google QUIC 也会被拦下）；国内直连应用正常放行 QUIC。
   # 注意：TUN 对 UDP 的 REJECT 不会回 ICMP 拒绝包，浏览器访问境外网站前仍建议顺手关掉 QUIC，避免首包等待回退。
-  - AND,((NETWORK,UDP),(DST-PORT,443),(OR,((GEOSITE,google),(GEOSITE,youtube),(GEOSITE,google-cn),(GEOSITE,googlefcm),(GEOSITE,google-gemini),(GEOSITE,google-deepmind),(GEOIP,google,no-resolve),(RULE-SET,ai-core),(RULE-SET,ai-auth),(GEOSITE,anthropic),(RULE-SET,ai-list),(GEOSITE,category-ai-!cn),(IP-CIDR,160.79.104.0/21,no-resolve),(IP-CIDR6,2607:6bc0::/32,no-resolve),(IP-ASN,399358,no-resolve),(DOMAIN-SUFFIX,bing.com),(RULE-SET,loyal-proxy)))),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(OR,((GEOSITE,google),(GEOSITE,youtube),(GEOSITE,google-cn),(GEOSITE,googlefcm),(GEOSITE,google-gemini),(GEOSITE,google-deepmind),(GEOIP,google,no-resolve),(RULE-SET,claude-core),(RULE-SET,ai-core),(RULE-SET,ai-auth),(GEOSITE,anthropic),(RULE-SET,ai-list),(GEOSITE,category-ai-!cn),(IP-CIDR,160.79.104.0/21,no-resolve),(IP-CIDR6,2607:6bc0::/32,no-resolve),(IP-ASN,399358,no-resolve),(DOMAIN-SUFFIX,bing.com),(RULE-SET,loyal-proxy)))),REJECT
+  # Claude 全链路与配套验证码/支付：配了独立 Claude 链式组时最高优先级锁死走独享落地（否则走 AI 组）。
+  - RULE-SET,claude-core,{{CLAUDE_TARGET}}
+  - GEOSITE,anthropic,{{CLAUDE_TARGET}}
+  - IP-CIDR,160.79.104.0/21,{{CLAUDE_TARGET}},no-resolve
+  - IP-CIDR6,2607:6bc0::/32,{{CLAUDE_TARGET}},no-resolve
+  - IP-ASN,399358,{{CLAUDE_TARGET}},no-resolve
   # Google 所有策略全部走 AI 组：包括 Gemini、AI Studio、Antigravity、YouTube 和 Google 登录，
   # 保证 Google 账号 Cookie 与所有 AI 服务始终从同一个支持 AI 的出口出去（同时防止上游把国内可达的 Google 域名放进直连暴露真实 IP）。
   - GEOSITE,google,AI
@@ -148,17 +156,13 @@ rules:
   - GEOSITE,google-deepmind,AI
   # AI 层：自己写的 AI + KYC 清单与配套验证清单最先匹配，不依赖上游。
   - RULE-SET,ai-core,AI
-  - RULE-SET,ai-auth,AI
-  - GEOSITE,anthropic,AI
+  - RULE-SET,ai-auth,{{CLAUDE_TARGET}}
   # 上游 AI 列表里收得太宽的项与模型仓库送去「其他」，其余进 AI 层（带内置 geosite 离线兜底，防首次启动规则集未下好时漏出）。
   - RULE-SET,ai-exclude,其他
   - RULE-SET,ai-list,AI
   - GEOSITE,category-ai-!cn,AI
-  # Google 与 Anthropic 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
+  # Google 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
   - GEOIP,google,AI,no-resolve
-  - IP-CIDR,160.79.104.0/21,AI,no-resolve
-  - IP-CIDR6,2607:6bc0::/32,AI,no-resolve
-  - IP-ASN,399358,AI,no-resolve
   # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
   - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
@@ -202,7 +206,10 @@ dns:
   # DNS 规则表（从上往下匹配）
   nameserver-policy:
     'rule-set:ai-exclude': ['https://1.1.1.1/dns-query#DNS', 'https://8.8.8.8/dns-query#DNS']
-    # 1. Google 全系、AI 本体、KYC、Cloudflare 验证码及配套登录验证 → AI 层节点
+    # 1. Claude 全系、Google 全系、其他 AI 本体、KYC、Cloudflare 验证码及配套登录验证 → 对应出口节点解析
+    'rule-set:claude-core': ['https://1.1.1.1/dns-query#{{CLAUDE_TARGET}}', 'https://8.8.8.8/dns-query#{{CLAUDE_TARGET}}']
+    'geosite:anthropic': ['https://1.1.1.1/dns-query#{{CLAUDE_TARGET}}', 'https://8.8.8.8/dns-query#{{CLAUDE_TARGET}}']
+    'rule-set:ai-auth': ['https://1.1.1.1/dns-query#{{CLAUDE_TARGET}}', 'https://8.8.8.8/dns-query#{{CLAUDE_TARGET}}']
     'geosite:google': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:youtube': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:google-cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
@@ -210,8 +217,6 @@ dns:
     'geosite:google-gemini': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:google-deepmind': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'rule-set:ai-core': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
-    'rule-set:ai-auth': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
-    'geosite:anthropic': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     # 2. 局域网、私有域名 → 系统或局域网 DNS（带国内加密 DNS 兜底，避免 macOS TUN 下 system 解析器空列表报错）

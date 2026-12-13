@@ -5,6 +5,7 @@
   用法（在脚本所在文件夹打开管理员 PowerShell）：
     powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1              交互式配置：启动时逐项选择
     powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -UpdateNodes Clash Verge 更新订阅后，原地刷新「组合配置」里的内联节点（不需要管理员）
+    powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -ExportMobile .\mobile  从已有「组合配置」导出手机端 Clash Mi 与 Shadowrocket 配置（不需要管理员）
     powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -DryRun      只生成并检查配置、预览各层节点，不改任何东西（不需要管理员）
     powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -Verify      配好之后跑一遍验证清单（不需要管理员）
   本文件必须保存为带 BOM 的 UTF-8，否则 Windows PowerShell 5.1 会把中文读乱。
@@ -12,6 +13,9 @@
     -Subscriptions 'all' -AiKeywords ';GPT' -TimeZone 'Singapore Standard Time' -AdBlock off -DualExit no -RestartClash -Yes
 
   其他参数：
+    -ChainNodes    链式代理（dialer-proxy）独享落地节点：填分享链接（vmess/vless/trojan/ss/hy2/socks5，多个用逗号隔开）、节点文件路径，或 keep（保留已有链式节点）
+    -ClaudeGroup   auto|on|off：配了链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启，Claude 全系仅走该落地 IP）
+    -ExportMobile  导出手机端配置到指定目录（生成 ClashMi-Mobile.yaml、Shadowrocket-AI.conf，有链式节点时附带 Shadowrocket-ChainNodes.txt）
     -GameAccel     兼容雷神 / UU 等内核驱动网游加速器：将 TUN strict-route 设为 false（消除 WFP 抢流导致的 Permission denied: getsockopt），并启用「游戏防串流」策略组防漏钩掉进共享机场节点被封号
     -RestartClash  由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
     -SkipSystem    只改 Clash，不动时区、对时和网卡
@@ -38,6 +42,9 @@ param(
     [Alias('WiredAdapter')][string]$DefaultAdapter,              # 默认出口：关 TUN 时一切走它；split 时直连也走它
     [Alias('WifiAdapter')][string]$ClashAdapter,                 # Clash 出口：all 时开 TUN 一切走它；split 时只有节点连接走它
     [Alias('HotspotGateway')][string]$LanDns,                    # 双出口时，局域网域名用的 DNS
+    [string]$ChainNodes,                                         # 链式代理落地节点：分享链接、文件路径或 keep
+    [ValidateSet('auto', 'on', 'off')][string]$ClaudeGroup = 'auto', # 是否为链式落地节点单独建立 Claude 锁死组
+    [string]$ExportMobile,                                       # 导出手机端 Clash Mi 与 Shadowrocket 配置到该目录
     [string]$ClashDir,       # Clash Verge 配置目录不在默认位置时（例如便携版）用它指定
     [switch]$GameAccel,      # 兼容雷神 / UU 等 WFP 驱动网游加速器：strict-route 设为 false 并启用「游戏防串流」兜底
     [switch]$RestartClash,   # 由脚本退出 Clash Verge，改完再自动打开
@@ -106,6 +113,48 @@ function YQ([string]$s) { return "'" + $s.Replace("'", "''") + "'" }
 function EscRe([string]$s) { return [regex]::Replace($s, '([\\^$.|?*+()\[\]{}])', '\$1') }
 function Read-Text([string]$p) { return [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) }
 function Write-Text([string]$p, [string]$t) { [System.IO.File]::WriteAllText($p, $t.Replace("`r`n", "`n"), $Utf8) }
+function Unquote-Yaml([string]$s) {
+    if ($null -eq $s) { return '' }
+    $t = $s.Trim()
+    if ($t.Length -ge 2 -and $t.StartsWith("'") -and $t.EndsWith("'")) { return $t.Substring(1, $t.Length - 2).Replace("''", "'") }
+    if ($t.Length -ge 2 -and $t.StartsWith('"') -and $t.EndsWith('"')) {
+        $inner = $t.Substring(1, $t.Length - 2)
+        return $inner.Replace('\"', '"').Replace('\\', '\')
+    }
+    $t = $t -replace '\s+#.*$', ''
+    return $t.Trim()
+}
+function Split-YamlFlowList([string]$raw) {
+    $t = $raw.Trim()
+    if ($t.StartsWith('[')) { $t = $t.Substring(1) }
+    if ($t.EndsWith(']')) { $t = $t.Substring(0, $t.Length - 1) }
+    $res = New-Object System.Collections.Generic.List[string]
+    $cur = New-Object System.Text.StringBuilder
+    $inSq = $false; $inDq = $false
+    for ($i = 0; $i -lt $t.Length; $i++) {
+        $ch = $t[$i]
+        if ($inSq) {
+            if ($ch -eq "'" -and ($i + 1 -lt $t.Length) -and $t[$i + 1] -eq "'") { [void]$cur.Append("''"); $i++; continue }
+            if ($ch -eq "'") { $inSq = $false }
+            [void]$cur.Append($ch)
+        } elseif ($inDq) {
+            if ($ch -eq '\' -and ($i + 1 -lt $t.Length)) { [void]$cur.Append($ch).Append($t[$i + 1]); $i++; continue }
+            if ($ch -eq '"') { $inDq = $false }
+            [void]$cur.Append($ch)
+        } else {
+            if ($ch -eq "'") { $inSq = $true; [void]$cur.Append($ch) }
+            elseif ($ch -eq '"') { $inDq = $true; [void]$cur.Append($ch) }
+            elseif ($ch -eq ',') {
+                $v = Unquote-Yaml ($cur.ToString())
+                if ($v -ne '') { $res.Add($v) }
+                [void]$cur.Clear()
+            } else { [void]$cur.Append($ch) }
+        }
+    }
+    $last = Unquote-Yaml ($cur.ToString())
+    if ($last -ne '') { $res.Add($last) }
+    return @($res)
+}
 
 # ───────────── Clash Verge 进程与本地控制接口 ─────────────
 function Find-ClashExe {
@@ -309,7 +358,927 @@ function Invoke-UpdateNodes {
     Say "已从 $count 个订阅文件同步最新节点到「组合配置」（$($existing.File)）。在 Clash Verge「订阅」页点一下重新激活即可生效。" 'Green'
 }
 
-# 双出口的设置记在全局扩展覆写配置的一行注释里；旧版本只写了 interface-name，那就是 all
+# 查找当前或已有的「组合配置」文件路径（优先找 current 指向的组合配置，其次找第一个 local 组合配置）
+function Find-CombinedProfilePath {
+    $all = @(Get-Subscriptions)
+    $pFile = Join-Path $VergeDir 'profiles.yaml'
+    if (Test-Path -LiteralPath $pFile) {
+        $cm = Select-String -LiteralPath $pFile -Pattern '^current:\s*(\S+)' | Select-Object -First 1
+        if ($cm) {
+            $cUid = $cm.Matches[0].Groups[1].Value.Trim()
+            $cSub = $all | Where-Object { $_.Uid -eq $cUid -and $_.File } | Select-Object -First 1
+            if ($cSub) {
+                $cp = Join-Path $VergeDir "profiles\$($cSub.File)"
+                if ((Test-Path -LiteralPath $cp) -and (Read-Text $cp).TrimStart([char]0xFEFF).StartsWith($ProfileMarker)) { return $cp }
+            }
+        }
+    }
+    $ex = $all | Where-Object { $_.Type -eq 'local' -and $_.File -and (Test-Path -LiteralPath "$VergeDir\profiles\$($_.File)") -and (Read-Text "$VergeDir\profiles\$($_.File)").TrimStart([char]0xFEFF).StartsWith($ProfileMarker) } | Select-Object -First 1
+    if ($ex) { return (Join-Path $VergeDir "profiles\$($ex.File)") }
+    return ''
+}
+
+# ───────────── 链式代理（dialer-proxy）解析与移动端（Clash Mi / Shadowrocket）导出 ─────────────
+function Decode-Base64Utf8([string]$b64) {
+    $s = ($b64 -replace '\s+', '').Replace('-', '+').Replace('_', '/')
+    switch ($s.Length % 4) {
+        2 { $s += '==' }
+        3 { $s += '=' }
+        1 { throw "无效的 Base64 内容：$b64" }
+    }
+    return [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))
+}
+
+function Parse-UriQuery([string]$q) {
+    $h = @{}
+    if ([string]::IsNullOrWhiteSpace($q)) { return $h }
+    foreach ($kv in ($q.TrimStart('?') -split '&')) {
+        if (-not $kv) { continue }
+        $parts = $kv -split '=', 2
+        $k = [uri]::UnescapeDataString($parts[0])
+        $v = if ($parts.Count -gt 1) { [uri]::UnescapeDataString($parts[1]) } else { '' }
+        $h[$k] = $v
+    }
+    return $h
+}
+
+function Convert-ShareUriToProxy([string]$rawUri, [int]$idx, [string]$dialerGroup = '链式前置') {
+    $u = $rawUri.Trim()
+    if ($u -match '^vmess://(.+)$') {
+        $payload = $Matches[1].Trim()
+        $j = (Decode-Base64Utf8 $payload) | ConvertFrom-Json
+        $name = if ($j.ps -and ([string]$j.ps).Trim()) { ([string]$j.ps).Trim() } else { "chain-vmess-$idx" }
+        $srv = ([string]$j.add).Trim().Trim('[', ']')
+        $port = [int]$j.port
+        $uuid = ([string]$j.id).Trim()
+        if (-not $srv -or -not $port -or -not $uuid) { throw "vmess 链接缺少服务器、端口或 UUID：$u" }
+        $aid = 0; [void][int]::TryParse([string]$j.aid, [ref]$aid)
+        $cipher = if ($j.scy -and ([string]$j.scy).Trim()) { ([string]$j.scy).Trim() } else { 'auto' }
+        $tls = (([string]$j.tls) -eq 'tls' -or ([string]$j.tls) -eq 'true')
+        $net = if ($j.net) { ([string]$j.net).Trim().ToLower() } else { 'tcp' }
+        $hostHdr = if ($j.host) { ([string]$j.host).Trim() } else { '' }
+        $sni = if ($j.sni -and ([string]$j.sni).Trim()) { ([string]$j.sni).Trim() } elseif ($tls -and $hostHdr -and $hostHdr -notmatch ',') { $hostHdr } else { '' }
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add("  - name: $(YQ $name)")
+        $lines.Add("    type: vmess")
+        $lines.Add("    server: $(YQ $srv)")
+        $lines.Add("    port: $port")
+        $lines.Add("    uuid: $(YQ $uuid)")
+        $lines.Add("    alterId: $aid")
+        $lines.Add("    cipher: $(YQ $cipher)")
+        $lines.Add("    udp: true")
+        if ($tls) {
+            $lines.Add("    tls: true")
+            if ($sni) { $lines.Add("    servername: $(YQ $sni)") }
+            if ($j.fp -and ([string]$j.fp).Trim()) { $lines.Add("    client-fingerprint: $(YQ ([string]$j.fp).Trim())") }
+            if ($j.alpn -and ([string]$j.alpn).Trim()) {
+                $alpns = @(([string]$j.alpn -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { YQ $_ })
+                if ($alpns.Count) { $lines.Add("    alpn: [$($alpns -join ', ')]") }
+            }
+        }
+        if ($net -eq 'ws') {
+            $wsPath = if ($j.path -and ([string]$j.path).Trim()) { ([string]$j.path).Trim() } else { '/' }
+            $lines.Add("    network: ws")
+            $lines.Add("    ws-opts:")
+            $lines.Add("      path: $(YQ $wsPath)")
+            if ($hostHdr) {
+                $lines.Add("      headers:")
+                $lines.Add("        Host: $(YQ $hostHdr)")
+            }
+        } elseif ($net -eq 'grpc') {
+            $lines.Add("    network: grpc")
+            if ($j.path -and ([string]$j.path).Trim()) {
+                $lines.Add("    grpc-opts:")
+                $lines.Add("      grpc-service-name: $(YQ ([string]$j.path).Trim())")
+            }
+        }
+        if ($dialerGroup) { $lines.Add("    dialer-proxy: $(YQ $dialerGroup)") }
+        return [pscustomobject]@{ Name = $name; Yaml = ($lines -join "`n") }
+    }
+
+    if ($u -match '^ss://([^#]+)(?:#(.*))?$') {
+        $body = $Matches[1].Trim()
+        $frag = if ($Matches[2]) { [uri]::UnescapeDataString($Matches[2].Trim()) } else { "chain-ss-$idx" }
+        $qPart = ''
+        if ($body -match '^([^\?]+)\?(.*)$') { $body = $Matches[1]; $qPart = $Matches[2] }
+        if ($body -match '^([^@]+)@(\[[^\]]+\]|[^:/?#]+):(\d+)/?$') {
+            $userInfo = $Matches[1]; $srv = $Matches[2].Trim('[', ']'); $port = [int]$Matches[3]
+            if ($userInfo -notmatch ':') { $userInfo = Decode-Base64Utf8 $userInfo }
+            else { $userInfo = [uri]::UnescapeDataString($userInfo) }
+        } else {
+            $decoded = Decode-Base64Utf8 $body
+            if ($decoded -notmatch '^(.+)@(\[[^\]]+\]|[^:/?#]+):(\d+)/?$') { throw "无法解析 ss 链接：$u" }
+            $userInfo = $Matches[1]; $srv = $Matches[2].Trim('[', ']'); $port = [int]$Matches[3]
+        }
+        $mp = $userInfo -split ':', 2
+        if ($mp.Count -lt 2) { throw "ss 链接缺少加密方式或密码：$u" }
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add("  - name: $(YQ $frag)")
+        $lines.Add("    type: ss")
+        $lines.Add("    server: $(YQ $srv)")
+        $lines.Add("    port: $port")
+        $lines.Add("    cipher: $(YQ $mp[0])")
+        $lines.Add("    password: $(YQ $mp[1])")
+        $lines.Add("    udp: true")
+        if ($dialerGroup) { $lines.Add("    dialer-proxy: $(YQ $dialerGroup)") }
+        return [pscustomobject]@{ Name = $frag; Yaml = ($lines -join "`n") }
+    }
+
+    if ($u -match '^(?<scheme>vless|trojan|hysteria2|hy2|socks5|socks)://(?:(?<user>[^@/?#]*)@)?(?<host>\[[^\]]+\]|[^:?/#]+):(?<port>\d+)/?(?:\?(?<query>[^#]*))?(?:#(?<frag>.*))?$') {
+        $scheme = $Matches.scheme.ToLower()
+        $userRaw = if ($Matches.user) { $Matches.user } else { '' }
+        $srv = $Matches.host.Trim('[', ']')
+        $port = [int]$Matches.port
+        $q = Parse-UriQuery $Matches.query
+        $name = if ($Matches.frag -and $Matches.frag.Trim()) { [uri]::UnescapeDataString($Matches.frag.Trim()) } else { "chain-$scheme-$idx" }
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add("  - name: $(YQ $name)")
+
+        if ($scheme -in 'socks5', 'socks') {
+            $lines.Add("    type: socks5")
+            $lines.Add("    server: $(YQ $srv)")
+            $lines.Add("    port: $port")
+            if ($userRaw) {
+                $up = $userRaw -split ':', 2
+                if ($up.Count -eq 2) {
+                    $lines.Add("    username: $(YQ ([uri]::UnescapeDataString($up[0])))")
+                    $lines.Add("    password: $(YQ ([uri]::UnescapeDataString($up[1])))")
+                } else {
+                    $dec = try { Decode-Base64Utf8 $userRaw } catch { '' }
+                    if ($dec -match '^([^:]+):(.*)$') {
+                        $lines.Add("    username: $(YQ $Matches[1])")
+                        $lines.Add("    password: $(YQ $Matches[2])")
+                    }
+                }
+            }
+            if ($q['tls'] -in '1', 'true', 'tls') { $lines.Add("    tls: true") }
+            $lines.Add("    udp: true")
+        } elseif ($scheme -in 'hysteria2', 'hy2') {
+            $lines.Add("    type: hysteria2")
+            $lines.Add("    server: $(YQ $srv)")
+            $lines.Add("    port: $port")
+            $lines.Add("    password: $(YQ ([uri]::UnescapeDataString($userRaw)))")
+            if ($q['sni']) { $lines.Add("    sni: $(YQ $q['sni'])") }
+            if ($q['insecure'] -in '1', 'true' -or $q['allowInsecure'] -in '1', 'true') { $lines.Add("    skip-cert-verify: true") }
+            if ($q['obfs']) {
+                $lines.Add("    obfs: $(YQ $q['obfs'])")
+                if ($q['obfs-password']) { $lines.Add("    obfs-password: $(YQ $q['obfs-password'])") }
+            }
+        } elseif ($scheme -eq 'trojan') {
+            $lines.Add("    type: trojan")
+            $lines.Add("    server: $(YQ $srv)")
+            $lines.Add("    port: $port")
+            $lines.Add("    password: $(YQ ([uri]::UnescapeDataString($userRaw)))")
+            $lines.Add("    udp: true")
+            $sni = if ($q['sni']) { $q['sni'] } elseif ($q['peer']) { $q['peer'] } else { '' }
+            if ($sni) { $lines.Add("    sni: $(YQ $sni)") }
+            if ($q['fp']) { $lines.Add("    client-fingerprint: $(YQ $q['fp'])") }
+            if ($q['allowInsecure'] -in '1', 'true' -or $q['insecure'] -in '1', 'true') { $lines.Add("    skip-cert-verify: true") }
+            $net = if ($q['type']) { $q['type'].ToLower() } else { 'tcp' }
+            if ($net -eq 'ws') {
+                $lines.Add("    network: ws")
+                $lines.Add("    ws-opts:")
+                $lines.Add("      path: $(YQ $(if ($q['path']) { $q['path'] } else { '/' }))")
+                if ($q['host']) { $lines.Add("      headers:"); $lines.Add("        Host: $(YQ $q['host'])") }
+            } elseif ($net -eq 'grpc') {
+                $lines.Add("    network: grpc")
+                $gSvc = if ($q['serviceName']) { $q['serviceName'] } else { $q['path'] }
+                if ($gSvc) { $lines.Add("    grpc-opts:"); $lines.Add("      grpc-service-name: $(YQ $gSvc)") }
+            }
+        } elseif ($scheme -eq 'vless') {
+            $lines.Add("    type: vless")
+            $lines.Add("    server: $(YQ $srv)")
+            $lines.Add("    port: $port")
+            $lines.Add("    uuid: $(YQ ([uri]::UnescapeDataString($userRaw)))")
+            $lines.Add("    udp: true")
+            $sec = if ($q['security']) { $q['security'].ToLower() } else { '' }
+            if ($sec -in 'tls', 'reality') {
+                $lines.Add("    tls: true")
+                $sni = if ($q['sni']) { $q['sni'] } elseif ($q['peer']) { $q['peer'] } else { '' }
+                if ($sni) { $lines.Add("    servername: $(YQ $sni)") }
+                if ($q['fp']) { $lines.Add("    client-fingerprint: $(YQ $q['fp'])") }
+                if ($q['flow']) { $lines.Add("    flow: $(YQ $q['flow'])") }
+                if ($q['allowInsecure'] -in '1', 'true' -or $q['insecure'] -in '1', 'true') { $lines.Add("    skip-cert-verify: true") }
+                if ($sec -eq 'reality' -and $q['pbk']) {
+                    $lines.Add("    reality-opts:")
+                    $lines.Add("      public-key: $(YQ $q['pbk'])")
+                    if ($q['sid']) { $lines.Add("      short-id: $(YQ $q['sid'])") }
+                }
+            }
+            $net = if ($q['type']) { $q['type'].ToLower() } else { 'tcp' }
+            if ($net -eq 'ws') {
+                $lines.Add("    network: ws")
+                $lines.Add("    ws-opts:")
+                $lines.Add("      path: $(YQ $(if ($q['path']) { $q['path'] } else { '/' }))")
+                if ($q['host']) { $lines.Add("      headers:"); $lines.Add("        Host: $(YQ $q['host'])") }
+            } elseif ($net -eq 'grpc') {
+                $lines.Add("    network: grpc")
+                $gSvc = if ($q['serviceName']) { $q['serviceName'] } else { $q['path'] }
+                if ($gSvc) { $lines.Add("    grpc-opts:"); $lines.Add("      grpc-service-name: $(YQ $gSvc)") }
+            }
+        }
+        if ($dialerGroup) { $lines.Add("    dialer-proxy: $(YQ $dialerGroup)") }
+        return [pscustomobject]@{ Name = $name; Yaml = ($lines -join "`n") }
+    }
+    throw "不支持或格式有误的代理节点链接：$u（支持 vmess / vless / trojan / ss / hysteria2 / socks5）"
+}
+
+function Parse-ProxyItemLines([string[]]$itemLines, [int]$baseIndent) {
+    $norm = @($itemLines | ForEach-Object { if ($_.Length -ge $baseIndent) { $_.Substring($baseIndent) } else { $_.TrimStart() } })
+    $first = $norm[0]
+    $fields = @{}
+    $isFlow = ($first -match '^-\s*\{(.*)\}\s*(#.*)?$')
+    if ($isFlow) {
+        $flowBody = $Matches[1]
+        foreach ($k in 'name', 'type', 'server', 'port', 'uuid', 'alterId', 'cipher', 'tls', 'servername', 'sni', 'password', 'username', 'network', 'flow', 'client-fingerprint', 'skip-cert-verify', 'dialer-proxy', 'obfs', 'obfs-password') {
+            if ($flowBody -match ('(?:^|,)\s*' + [regex]::Escape($k) + ':\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}\[\]]+)')) {
+                $fields[$k] = Unquote-Yaml $Matches[1]
+            }
+        }
+        if ($flowBody -match 'ws-opts:\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}') {
+            $wsb = $Matches[1]
+            if ($wsb -match 'path:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)') { $fields['ws_path'] = Unquote-Yaml $Matches[1] }
+            if ($wsb -match 'Host:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)') { $fields['ws_host'] = Unquote-Yaml $Matches[1] }
+        }
+        if ($flowBody -match 'grpc-service-name:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)') { $fields['grpc_service'] = Unquote-Yaml $Matches[1] }
+        if ($flowBody -match 'public-key:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)') { $fields['pbk'] = Unquote-Yaml $Matches[1] }
+        if ($flowBody -match 'short-id:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)') { $fields['sid'] = Unquote-Yaml $Matches[1] }
+    } else {
+        $subSec = ''
+        foreach ($nl in $norm) {
+            if ($nl -match '^(?:-\s+|  )([a-zA-Z0-9_-]+):\s*(.*)$') {
+                $k = $Matches[1]; $v = $Matches[2].Trim()
+                if ($v -eq '' -or $v.StartsWith('#')) { $subSec = $k }
+                else { $subSec = ''; $fields[$k] = Unquote-Yaml $v }
+            } elseif ($subSec -eq 'ws-opts') {
+                if ($nl -match '^\s{4}path:\s*(.+)$') { $fields['ws_path'] = Unquote-Yaml $Matches[1] }
+                elseif ($nl -match '^\s{6}Host:\s*(.+)$') { $fields['ws_host'] = Unquote-Yaml $Matches[1] }
+            } elseif ($subSec -eq 'grpc-opts' -and $nl -match '^\s{4}grpc-service-name:\s*(.+)$') {
+                $fields['grpc_service'] = Unquote-Yaml $Matches[1]
+            } elseif ($subSec -eq 'reality-opts') {
+                if ($nl -match '^\s{4}public-key:\s*(.+)$') { $fields['pbk'] = Unquote-Yaml $Matches[1] }
+                elseif ($nl -match '^\s{4}short-id:\s*(.+)$') { $fields['sid'] = Unquote-Yaml $Matches[1] }
+            }
+        }
+    }
+    return [pscustomobject]@{ IsFlow = $isFlow; NormLines = $norm; Fields = $fields }
+}
+
+function Format-ProxyItemForTopLevel($parsed, [string]$overrideName = '', [string]$overrideDialer = '', [switch]$StripInterface) {
+    $finalName = if ($overrideName) { $overrideName } else { $parsed.Fields['name'] }
+    if ($parsed.IsFlow) {
+        $line = $parsed.NormLines[0]
+        if ($overrideName) {
+            $reN = [regex]::new('(^-\s*\{\s*|,\s*)name:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)')
+            $line = $reN.Replace($line, { param($m) "$($m.Groups[1].Value)name: $(YQ $finalName)" }, 1)
+        }
+        if ($StripInterface) {
+            $line = $line -replace ',\s*interface-name:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)', ''
+            $line = $line -replace '(\{\s*)interface-name:\s*(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)\s*,\s*', '$1'
+        }
+        if ($overrideDialer) {
+            if ($line -match '(?:^|\{|,)\s*dialer-proxy:\s*') {
+                $line = $line -replace '((?:^|\{|,)\s*dialer-proxy:\s*)(''(?:''''|[^''])*''|"(?:\\.|[^"])*"|[^,}]+)', ('${1}' + (YQ $overrideDialer))
+            } else {
+                $line = $line -replace '\}\s*(#.*)?$', (", dialer-proxy: $(YQ $overrideDialer) }")
+            }
+        }
+        return ('  ' + $line)
+    } else {
+        $out = New-Object System.Collections.Generic.List[string]
+        $hasDialer = $false
+        foreach ($nl in $parsed.NormLines) {
+            if ($StripInterface -and $nl -match '^(?:-\s+|  )interface-name:\s*') { continue }
+            if ($overrideName -and $nl -match '^(-\s+|  )name:\s*(.+)$') {
+                $out.Add('  ' + $Matches[1] + 'name: ' + (YQ $finalName))
+                continue
+            }
+            if ($overrideDialer -and $nl -match '^(-\s+|  )dialer-proxy:\s*(.+)$') {
+                $out.Add('  ' + $Matches[1] + 'dialer-proxy: ' + (YQ $overrideDialer))
+                $hasDialer = $true
+                continue
+            }
+            $out.Add('  ' + $nl)
+        }
+        if ($overrideDialer -and -not $hasDialer) { $out.Add("    dialer-proxy: $(YQ $overrideDialer)") }
+        return ($out -join "`n")
+    }
+}
+
+function Convert-ProxyFieldsToUri([hashtable]$f) {
+    $t = if ($f['type']) { $f['type'].ToLower() } else { '' }
+    $name = if ($f['name']) { $f['name'] } else { 'node' }
+    $srv = if ($f['server']) { $f['server'] } else { '' }
+    $port = if ($f['port']) { $f['port'] } else { '' }
+    if (-not $srv -or -not $port) { return '' }
+    $hostPart = if ($srv -match ':' -and -not $srv.StartsWith('[')) { "[$srv]" } else { $srv }
+    $frag = [uri]::EscapeDataString($name)
+
+    if ($t -eq 'vmess') {
+        $tlsVal = if ($f['tls'] -in 'true', 'tls', '1') { 'tls' } else { '' }
+        $netVal = if ($f['network']) { $f['network'] } else { 'tcp' }
+        $sniVal = if ($f['servername']) { $f['servername'] } elseif ($f['sni']) { $f['sni'] } else { '' }
+        $hostVal = if ($f['ws_host']) { $f['ws_host'] } elseif ($netVal -eq 'ws' -and $sniVal) { $sniVal } else { '' }
+        $pathVal = if ($f['ws_path']) { $f['ws_path'] } elseif ($f['grpc_service']) { $f['grpc_service'] } elseif ($netVal -eq 'ws') { '/' } else { '' }
+        $obj = [ordered]@{
+            v    = '2'
+            ps   = [string]$name
+            add  = [string]$srv
+            port = [string]$port
+            id   = [string]$f['uuid']
+            aid  = [string]$(if ($f['alterId']) { $f['alterId'] } else { '0' })
+            scy  = [string]$(if ($f['cipher']) { $f['cipher'] } else { 'auto' })
+            net  = [string]$netVal
+            type = 'none'
+            host = [string]$hostVal
+            path = [string]$pathVal
+            tls  = [string]$tlsVal
+            sni  = [string]$sniVal
+            alpn = ''
+            fp   = [string]$(if ($f['client-fingerprint']) { $f['client-fingerprint'] } else { '' })
+        }
+        $jsonBytes = [System.Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Compress))
+        return 'vmess://' + [Convert]::ToBase64String($jsonBytes)
+    }
+    if ($t -eq 'ss') {
+        $rawAuth = "$($f['cipher']):$($f['password'])"
+        $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($rawAuth)).TrimEnd('=')
+        return "ss://${b64}@${hostPart}:${port}#${frag}"
+    }
+    if ($t -in 'vless', 'trojan', 'hysteria2') {
+        $cred = if ($t -eq 'vless') { $f['uuid'] } else { $f['password'] }
+        $qp = New-Object System.Collections.Generic.List[string]
+        $sniVal = if ($f['servername']) { $f['servername'] } elseif ($f['sni']) { $f['sni'] } else { '' }
+        if ($t -eq 'vless') {
+            $qp.Add('encryption=none')
+            if ($f['pbk']) {
+                $qp.Add('security=reality')
+                $qp.Add("pbk=$([uri]::EscapeDataString($f['pbk']))")
+                if ($f['sid']) { $qp.Add("sid=$([uri]::EscapeDataString($f['sid']))") }
+            } elseif ($f['tls'] -in 'true', 'tls', '1') {
+                $qp.Add('security=tls')
+            }
+            if ($f['flow']) { $qp.Add("flow=$([uri]::EscapeDataString($f['flow']))") }
+        }
+        if ($sniVal) { $qp.Add("sni=$([uri]::EscapeDataString($sniVal))") }
+        if ($f['client-fingerprint']) { $qp.Add("fp=$([uri]::EscapeDataString($f['client-fingerprint']))") }
+        if ($f['skip-cert-verify'] -in 'true', '1') {
+            $qp.Add($(if ($t -eq 'hysteria2') { 'insecure=1' } else { 'allowInsecure=1' }))
+        }
+        if ($t -eq 'hysteria2' -and $f['obfs']) {
+            $qp.Add("obfs=$([uri]::EscapeDataString($f['obfs']))")
+            if ($f['obfs-password']) { $qp.Add("obfs-password=$([uri]::EscapeDataString($f['obfs-password']))") }
+        }
+        if ($f['network'] -eq 'ws') {
+            $qp.Add('type=ws')
+            if ($f['ws_path']) { $qp.Add("path=$([uri]::EscapeDataString($f['ws_path']))") }
+            if ($f['ws_host']) { $qp.Add("host=$([uri]::EscapeDataString($f['ws_host']))") }
+        } elseif ($f['network'] -eq 'grpc') {
+            $qp.Add('type=grpc')
+            if ($f['grpc_service']) { $qp.Add("serviceName=$([uri]::EscapeDataString($f['grpc_service']))") }
+        }
+        $qs = if ($qp.Count) { '?' + ($qp -join '&') } else { '' }
+        return "${t}://$([uri]::EscapeDataString($cred))@${hostPart}:${port}${qs}#${frag}"
+    }
+    if ($t -eq 'socks5') {
+        $auth = if ($f['username']) { "$([uri]::EscapeDataString($f['username'])):$([uri]::EscapeDataString($f['password']))@" } else { '' }
+        return "socks5://${auth}${hostPart}:${port}#${frag}"
+    }
+    return ''
+}
+
+function Split-YamlProxyItems([string[]]$sectionLines) {
+    $items = New-Object System.Collections.ArrayList
+    $ind = -1
+    $curLines = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in $sectionLines) {
+        $l = $raw.TrimEnd("`r")
+        if ([string]::IsNullOrWhiteSpace($l) -or $l -match '^\s*#') { continue }
+        if ($l -match '^(\s*)-\s+(.*)$') {
+            $thisInd = $Matches[1].Length
+            if ($ind -lt 0) { $ind = $thisInd }
+            if ($thisInd -eq $ind) {
+                if ($curLines.Count -gt 0) {
+                    [void]$items.Add((Parse-ProxyItemLines $curLines.ToArray() $ind))
+                    $curLines.Clear()
+                }
+                $curLines.Add($l)
+                continue
+            }
+        }
+        if ($curLines.Count -gt 0) { $curLines.Add($l) }
+    }
+    if ($curLines.Count -gt 0 -and $ind -ge 0) { [void]$items.Add((Parse-ProxyItemLines $curLines.ToArray() $ind)) }
+    return @($items.ToArray())
+}
+
+function Test-SafeLeafPath([string]$p) {
+    if ([string]::IsNullOrWhiteSpace($p) -or $p.Length -gt 248) { return $false }
+    if ($p -match '^[a-zA-Z][a-zA-Z0-9+.-]*://' -or $p -match '[\r\n?*<>|"]') { return $false }
+    try { return [bool](Test-Path -LiteralPath $p -PathType Leaf -ErrorAction SilentlyContinue) } catch { return $false }
+}
+
+function Get-ExistingChainNodes([string]$profPath, [string]$targetDialer = '链式前置') {
+    $res = New-Object System.Collections.ArrayList
+    if (-not (Test-SafeLeafPath $profPath)) { return @() }
+    $lines = [System.IO.File]::ReadAllLines($profPath, [System.Text.Encoding]::UTF8)
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].TrimEnd("`r") -match '^proxies:\s*(#.*)?$') { $start = $i; break } }
+    if ($start -lt 0) { return @() }
+    $sec = New-Object System.Collections.Generic.List[string]
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+        $l = $lines[$i].TrimEnd("`r")
+        if ($l -match '^[^\s#-]') { break }
+        $sec.Add($l)
+    }
+    foreach ($p in (Split-YamlProxyItems $sec.ToArray())) {
+        if ($p.Fields['type'] -ne 'direct' -and $p.Fields['dialer-proxy']) {
+            $yaml = Format-ProxyItemForTopLevel $p '' $targetDialer -StripInterface
+            [void]$res.Add([pscustomobject]@{ Name = $p.Fields['name']; Dialer = $p.Fields['dialer-proxy']; Yaml = $yaml; Fields = $p.Fields })
+        }
+    }
+    return @($res.ToArray())
+}
+
+function Resolve-ChainNodes([string]$spec, [string]$existingProfPath) {
+    $res = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrWhiteSpace($spec)) { return @() }
+    $trimmed = $spec.Trim()
+    if ($trimmed.ToLower() -in 'none', 'off', 'no') { return @() }
+    if ($trimmed.ToLower() -eq 'keep') {
+        $kept = @(Get-ExistingChainNodes $existingProfPath '链式前置')
+        if ($kept.Count -eq 0) { throw '指定了 -ChainNodes keep，但已有「组合配置」中没有检测到任何带 dialer-proxy 的链式落地节点。' }
+        return $kept
+    }
+    $rawContent = if (Test-SafeLeafPath $trimmed) { Read-Text $trimmed } else { $trimmed }
+    if ($rawContent -match '(?m)^\s*(proxies:\s*$|-\s*\{?\s*name:\s*)') {
+        $yLines = @($rawContent -split "`r?`n")
+        $pStart = 0
+        for ($i = 0; $i -lt $yLines.Count; $i++) { if ($yLines[$i] -match '^proxies:\s*(#.*)?$') { $pStart = $i + 1; break } }
+        $sec = New-Object System.Collections.Generic.List[string]
+        for ($i = $pStart; $i -lt $yLines.Count; $i++) {
+            if ($pStart -gt 0 -and $yLines[$i] -match '^[^\s#-]') { break }
+            $sec.Add($yLines[$i])
+        }
+        $seen = @{}
+        foreach ($p in (Split-YamlProxyItems $sec.ToArray())) {
+            if ($p.Fields['type'] -eq 'direct' -or -not $p.Fields['name']) { continue }
+            $nm = $p.Fields['name']; $base = $nm; $n = 2
+            while ($seen.ContainsKey($nm)) { $nm = "$base-$n"; $n++ }
+            $seen[$nm] = $true
+            [void]$res.Add([pscustomobject]@{ Name = $nm; Dialer = '链式前置'; Yaml = (Format-ProxyItemForTopLevel $p $nm '链式前置' -StripInterface); Fields = $p.Fields })
+        }
+        if ($res.Count -eq 0) { throw '提供的节点 YAML 文件中没有解析到有效代理节点。' }
+        return @($res.ToArray())
+    }
+    $tokens = @($rawContent -split '[\r\n,;]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+    $seen = @{}
+    $idx = 1
+    foreach ($tok in $tokens) {
+        $item = Convert-ShareUriToProxy $tok $idx '链式前置'
+        $nm = $item.Name; $base = $nm; $n = 2
+        while ($seen.ContainsKey($nm)) { $nm = "$base-$n"; $n++ }
+        if ($nm -ne $item.Name) {
+            $parsedTmp = (Split-YamlProxyItems ($item.Yaml -split "`n"))[0]
+            $item = [pscustomobject]@{ Name = $nm; Yaml = (Format-ProxyItemForTopLevel $parsedTmp $nm '链式前置') }
+        }
+        $seen[$nm] = $true
+        [void]$res.Add($item)
+        $idx++
+    }
+    return @($res.ToArray())
+}
+
+function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
+    $profPath = if ($sourceProfile) { $sourceProfile } else { Find-CombinedProfilePath }
+    if (-not $profPath -or -not (Test-Path -LiteralPath $profPath)) {
+        throw '找不到已生成的「组合配置」：请先完整运行一次脚本生成组合配置，再导出移动端配置。'
+    }
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    $resolvedOut = (Resolve-Path -LiteralPath $outDir).Path
+
+    # 按顶层键拆分 YAML 段落
+    $sections = @{}
+    $curKey = ''
+    foreach ($raw in [System.IO.File]::ReadAllLines($profPath, [System.Text.Encoding]::UTF8)) {
+        $l = $raw.TrimStart([char]0xFEFF).TrimEnd("`r")
+        if ($l -match '^([a-zA-Z0-9_-]+):\s*(#.*)?$') {
+            $curKey = $Matches[1]
+            if (-not $sections.ContainsKey($curKey)) { $sections[$curKey] = New-Object System.Collections.Generic.List[string] }
+            continue
+        }
+        if ($curKey -and $l -notmatch '^#') { $sections[$curKey].Add($l) }
+        elseif ($curKey -and $l -match '^\s+#') { $sections[$curKey].Add($l) }
+    }
+
+    $flatProxies = New-Object System.Collections.Generic.List[string]
+    $usedNames = @{}
+    $chainedList = New-Object System.Collections.ArrayList
+
+    # 1. 提取顶层非 direct 节点（保留 dialer-proxy，剔除桌面网卡 interface-name）
+    if ($sections.ContainsKey('proxies')) {
+        foreach ($p in (Split-YamlProxyItems $sections['proxies'].ToArray())) {
+            if ($p.Fields['type'] -eq 'direct' -or -not $p.Fields['name']) { continue }
+            $nm = $p.Fields['name']
+            $usedNames[$nm] = $true
+            $flatProxies.Add((Format-ProxyItemForTopLevel $p '' '' -StripInterface))
+            if ($p.Fields['dialer-proxy']) {
+                [void]$chainedList.Add([pscustomobject]@{ Name = $nm; Dialer = $p.Fields['dialer-proxy']; Fields = $p.Fields })
+            }
+        }
+    }
+
+    # 2. 扁平化展开所有 proxy-providers (type: inline) 到顶层 proxies，兼容一切 Mihomo 移动端客户端
+    $provNodes = @{}
+    if ($sections.ContainsKey('proxy-providers')) {
+        $pLines = $sections['proxy-providers']
+        $i = 0
+        while ($i -lt $pLines.Count) {
+            $l = $pLines[$i]
+            if ($l -match '^  (''[^'']+''|"[^"]+"|[^:#\s][^:]*):\s*(#.*)?$') {
+                $pKey = Unquote-Yaml $Matches[1]
+                $exFilter = ''; $exType = ''; $prefix = ''
+                $payloadLines = New-Object System.Collections.Generic.List[string]
+                $inPay = $false
+                $i++
+                while ($i -lt $pLines.Count -and $pLines[$i] -notmatch '^  (''[^'']+''|"[^"]+"|[^:#\s][^:]*):\s*(#.*)?$') {
+                    $pl = $pLines[$i]
+                    if (-not $inPay) {
+                        if ($pl -match '^\s{4}exclude-filter:\s*(.+)$') { $exFilter = Unquote-Yaml $Matches[1] }
+                        elseif ($pl -match '^\s{4}exclude-type:\s*(.+)$') { $exType = (Unquote-Yaml $Matches[1]).ToLower() }
+                        elseif ($pl -match '^\s{6}additional-prefix:\s*(.+)$') { $prefix = Unquote-Yaml $Matches[1] }
+                        elseif ($pl -match '^\s{4}payload:\s*(#.*)?$') { $inPay = $true }
+                    } else {
+                        $payloadLines.Add($pl)
+                    }
+                    $i++
+                }
+                $pList = New-Object System.Collections.Generic.List[string]
+                $exTypes = if ($exType) { @($exType -split '\|' | ForEach-Object { $_.Trim().ToLower() }) } else { @() }
+                foreach ($item in (Split-YamlProxyItems $payloadLines.ToArray())) {
+                    $rawName = $item.Fields['name']
+                    $pType = if ($item.Fields['type']) { $item.Fields['type'].ToLower() } else { '' }
+                    if (-not $rawName) { continue }
+                    if ($pType -eq 'direct' -or ($exTypes -contains $pType)) { continue }
+                    if ($exFilter -and ($rawName -cmatch $exFilter)) { continue }
+                    $fullName = $prefix + $rawName
+                    $baseN = $fullName; $dupIdx = 2
+                    while ($usedNames.ContainsKey($fullName)) { $fullName = "$baseN $dupIdx"; $dupIdx++ }
+                    $usedNames[$fullName] = $true
+                    $pList.Add($fullName)
+                    $flatProxies.Add((Format-ProxyItemForTopLevel $item $fullName '' -StripInterface))
+                }
+                $provNodes[$pKey] = @($pList)
+                continue
+            }
+            $i++
+        }
+    }
+    if ($flatProxies.Count -eq 0) { throw '「组合配置」中没有提取到任何可用代理节点，无法导出。' }
+
+    # 3. 解析并展开 proxy-groups（移除桌面专属组 直连 / Minecraft兜底 / 游戏防串流，将 use + filter 静态展开为显式节点列表）
+    $dropGroups = @('直连', 'Minecraft兜底', '游戏防串流')
+    $groups = New-Object System.Collections.ArrayList
+    if ($sections.ContainsKey('proxy-groups')) {
+        $gLines = $sections['proxy-groups']
+        $curG = $null; $listMode = ''
+        foreach ($gl in $gLines) {
+            if ([string]::IsNullOrWhiteSpace($gl) -or $gl -match '^\s*#') { continue }
+            if ($gl -match '^  -\s+([a-zA-Z0-9_-]+):\s*(.*)$') {
+                if ($curG) { [void]$groups.Add([pscustomobject]$curG) }
+                $curG = @{ Name = ''; Type = 'select'; Proxies = (New-Object System.Collections.Generic.List[string]); Use = (New-Object System.Collections.Generic.List[string]); Filter = ''; ExcludeFilter = ''; Url = ''; Interval = '' }
+                $listMode = ''
+                $k = $Matches[1]; $v = $Matches[2].Trim()
+                if ($k -eq 'name') { $curG.Name = Unquote-Yaml $v }
+            } elseif ($curG -and $gl -match '^    ([a-zA-Z0-9_-]+):\s*(.*)$') {
+                $k = $Matches[1]; $v = $Matches[2].Trim()
+                $listMode = ''
+                switch ($k) {
+                    'name'           { $curG.Name = Unquote-Yaml $v }
+                    'type'           { $curG.Type = Unquote-Yaml $v }
+                    'filter'         { $curG.Filter = Unquote-Yaml $v }
+                    'exclude-filter' { $curG.ExcludeFilter = Unquote-Yaml $v }
+                    'url'            { $curG.Url = Unquote-Yaml $v }
+                    'interval'       { $curG.Interval = Unquote-Yaml $v }
+                    'proxies'        { if ($v.StartsWith('[')) { foreach ($x in (Split-YamlFlowList $v)) { $curG.Proxies.Add($x) } } elseif (-not $v) { $listMode = 'proxies' } }
+                    'use'            { if ($v.StartsWith('[')) { foreach ($x in (Split-YamlFlowList $v)) { $curG.Use.Add($x) } } elseif (-not $v) { $listMode = 'use' } }
+                }
+            } elseif ($curG -and $listMode -and $gl -match '^      -\s+(.+)$') {
+                $val = Unquote-Yaml $Matches[1]
+                if ($listMode -eq 'proxies') { $curG.Proxies.Add($val) } elseif ($listMode -eq 'use') { $curG.Use.Add($val) }
+            }
+        }
+        if ($curG) { [void]$groups.Add([pscustomobject]$curG) }
+    }
+
+    $mobileGroupLines = New-Object System.Collections.Generic.List[string]
+    $hasClaudeGroup = $false
+    $adBlockDefaultReject = $false
+    foreach ($g in $groups) {
+        if ($dropGroups -contains $g.Name) { continue }
+        if ($g.Name -eq 'Claude') { $hasClaudeGroup = $true }
+        if ($g.Name -eq '广告拦截' -and $g.Proxies.Count -gt 0 -and $g.Proxies[0] -eq 'REJECT') { $adBlockDefaultReject = $true }
+        $resolved = New-Object System.Collections.Generic.List[string]
+        foreach ($px in $g.Proxies) {
+            $mapped = if ($px -eq '直连') { 'DIRECT' } else { $px }
+            if ($dropGroups -contains $mapped) { continue }
+            if (-not $resolved.Contains($mapped)) { $resolved.Add($mapped) }
+        }
+        foreach ($u in $g.Use) {
+            if (-not $provNodes.ContainsKey($u)) { continue }
+            foreach ($pn in $provNodes[$u]) {
+                if ($g.Filter -and ($pn -cnotmatch $g.Filter)) { continue }
+                if ($g.ExcludeFilter -and ($pn -cmatch $g.ExcludeFilter)) { continue }
+                if (-not $resolved.Contains($pn)) { $resolved.Add($pn) }
+            }
+        }
+        if ($resolved.Count -eq 0) { $resolved.Add('REJECT') }
+        $mobileGroupLines.Add("  - name: $(YQ $g.Name)")
+        $mobileGroupLines.Add("    type: $($g.Type)")
+        $mobileGroupLines.Add("    proxies:")
+        foreach ($rp in $resolved) { $mobileGroupLines.Add("      - $(YQ $rp)") }
+        if ($g.Url) { $mobileGroupLines.Add("    url: $(YQ $g.Url)") }
+        if ($g.Interval) { $mobileGroupLines.Add("    interval: $($g.Interval)") }
+    }
+
+    # 4. 清理 rule-providers、rules、dns、sniffer 生成 ClashMi-Mobile.yaml
+    $rpLines = New-Object System.Collections.Generic.List[string]
+    if ($sections.ContainsKey('rule-providers')) {
+        foreach ($l in $sections['rule-providers']) {
+            if ($l -match '^(\s*proxy:\s*)直连\s*$') { $rpLines.Add($Matches[1] + 'DIRECT') }
+            else { $rpLines.Add($l) }
+        }
+    }
+
+    $cleanRules = New-Object System.Collections.Generic.List[string]
+    $ruleSetTargetMap = @{}
+    if ($sections.ContainsKey('rules')) {
+        foreach ($l in $sections['rules']) {
+            if ($l -match '^\s*-\s*PROCESS-NAME,') { continue }
+            if ($l -match ',(Minecraft兜底|游戏防串流)(\s|,|$)') { continue }
+            if ($l -match '^\s*-\s*IP-ASN,') { continue }
+            $cl = $l -replace ',\(IP-ASN,\d+(?:,no-resolve)?\)', '' -replace '\(IP-ASN,\d+(?:,no-resolve)?\),', ''
+            $cl = $cl -replace ',直连(?=\s*(?:,no-resolve)?\s*$)', ',DIRECT'
+            if ($cl -match '^\s*-\s*RULE-SET,([^,\s]+),([^,\s]+)') { $ruleSetTargetMap[$Matches[1]] = $Matches[2] }
+            $cleanRules.Add($cl)
+        }
+    }
+
+    $cleanDns = New-Object System.Collections.Generic.List[string]
+    if ($sections.ContainsKey('dns')) {
+        foreach ($l in $sections['dns']) {
+            if ($l -match '^\s*listen:\s*') { continue }
+            $dl = $l.Replace('#直连-备用', '').Replace('#直连', '')
+            if ($dl -match "^(\s*'(?:rule-set:loyal-private|geosite:private)':\s*)\[.*\]\s*$") {
+                $dl = $Matches[1] + "['system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
+            }
+            $cleanDns.Add($dl)
+        }
+    }
+
+    $snifferBlock = if ($sections.ContainsKey('sniffer')) { "sniffer:`n" + ($sections['sniffer'] -join "`n") } else { $SharedRulesAndDns.Sniffer.TrimEnd() }
+
+    $clashMiText = @(
+        '# Clash Mi / FlClash / Mihomo 移动端专用配置（由 Setup-ClashAI.ps1 从桌面端「组合配置」自动导出）'
+        '# 已将所有内联订阅节点扁平化，并剥离桌面双网卡绑定（interface-name）、进程规则与校园网内网 DNS，手机 Wi-Fi / 5G 蜂窝网络通用。'
+        'mixed-port: 7890'
+        'allow-lan: false'
+        'mode: rule'
+        'ipv6: false'
+        'unified-delay: true'
+        'tcp-concurrent: true'
+        'profile:'
+        '  store-selected: true'
+        '  store-fake-ip: true'
+        ''
+        'proxies:'
+        ($flatProxies -join "`n")
+        ''
+        'proxy-groups:'
+        ($mobileGroupLines -join "`n")
+        ''
+        'rule-providers:'
+        ($rpLines -join "`n")
+        ''
+        'rules:'
+        ($cleanRules -join "`n")
+        ''
+        'dns:'
+        ($cleanDns -join "`n")
+        ''
+        $snifferBlock
+    ) -join "`n"
+    $clashMiText += "`n"
+
+    $clashMiPath = Join-Path $resolvedOut 'ClashMi-Mobile.yaml'
+    Write-Text $clashMiPath $clashMiText
+
+    $mihomo = @("$env:ProgramFiles\Clash Verge\verge-mihomo.exe", "$env:LOCALAPPDATA\Programs\Clash Verge\verge-mihomo.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($mihomo) {
+        $out = & $mihomo -t -d $VergeDir -f $clashMiPath 2>&1 | Out-String
+        if ($out -notmatch 'test is successful') {
+            throw "导出的 ClashMi-Mobile.yaml 内核检查未通过：`n$out"
+        }
+    }
+
+    # 5. 生成 iOS Shadowrocket 原生分流配置 Shadowrocket-AI.conf（以及链式落地节点一键导入清单）
+    $inlineRp = @{}
+    if ($sections.ContainsKey('rule-providers')) {
+        $rpl = $sections['rule-providers']
+        $curRpName = ''; $curRpType = ''; $curRpBeh = 'classical'; $inRpPay = $false
+        foreach ($l in $rpl) {
+            if ($l -match '^  ([a-zA-Z0-9_-]+):\s*(#.*)?$') {
+                $curRpName = $Matches[1]; $curRpType = ''; $curRpBeh = 'classical'; $inRpPay = $false
+                continue
+            }
+            if (-not $curRpName) { continue }
+            if (-not $inRpPay) {
+                if ($l -match '^\s{4}type:\s*(\S+)') {
+                    $curRpType = Unquote-Yaml $Matches[1]
+                    if ($curRpType -eq 'inline') { $inlineRp[$curRpName] = @{ Behavior = $curRpBeh; Items = (New-Object System.Collections.Generic.List[string]) } }
+                } elseif ($l -match '^\s{4}behavior:\s*(\S+)') {
+                    $curRpBeh = Unquote-Yaml $Matches[1]
+                    if ($inlineRp.ContainsKey($curRpName)) { $inlineRp[$curRpName].Behavior = $curRpBeh }
+                } elseif ($l -match '^\s{4}payload:\s*(#.*)?$') {
+                    $inRpPay = $true
+                }
+            } elseif ($curRpType -eq 'inline' -and $l -match '^\s{6,}-\s+(.+)$') {
+                $inlineRp[$curRpName].Items.Add((Unquote-Yaml $Matches[1]))
+            }
+        }
+    }
+
+    $claudeTarget = if ($hasClaudeGroup) { 'Claude' } else { 'AI' }
+    $chainNames = @($chainedList | ForEach-Object { $_.Name })
+    $frontGroupName = if ($chainedList.Count -gt 0 -and $chainedList[0].Dialer) { $chainedList[0].Dialer } else { '链式前置' }
+    $srGroups = New-Object System.Collections.Generic.List[string]
+    $nonChainLookahead = ''
+    $chainAlt = ''
+    if ($chainNames.Count -gt 0) {
+        $chainAlt = ($chainNames | ForEach-Object { (EscRe $_) -replace ',', '.' }) -join '|'
+        $nonChainLookahead = "(?!^($chainAlt)`$)"
+        if ($hasClaudeGroup) {
+            $srGroups.Add("Claude = select, REJECT, policy-regex-filter=^($chainAlt)`$")
+        }
+        $srGroups.Add("$frontGroupName = select, REJECT, policy-regex-filter=^${nonChainLookahead}(?!.*($InfoFilter)).+")
+    }
+    $aiRegex = if ($chainAlt) {
+        "^((${chainAlt})`$|(?!.*(${BlockAI}|${InfoFilter})).*(${RegionAI}|GPT))"
+    } else {
+        "^(?!.*(${BlockAI}|${InfoFilter})).*(${RegionAI}|GPT)"
+    }
+    if ($hasClaudeGroup) {
+        $srGroups.Add("AI = select, REJECT, Claude, policy-regex-filter=$aiRegex")
+    } else {
+        $srGroups.Add("AI = select, REJECT, policy-regex-filter=$aiRegex")
+    }
+    $srGroups.Add("其他 = select, policy-regex-filter=^${nonChainLookahead}(?!.*($InfoFilter)).+")
+    if ($adBlockDefaultReject) {
+        $srGroups.Add('广告拦截 = select, REJECT, DIRECT')
+    }
+
+    $srRules = New-Object System.Collections.Generic.List[string]
+    $seenSrRules = @{}
+    function Add-SrRule([string]$r) {
+        if (-not $seenSrRules.ContainsKey($r)) { $seenSrRules[$r] = $true; $srRules.Add($r) }
+    }
+    function Expand-InlineRpToSr([string]$rpName, [string]$target) {
+        if (-not $inlineRp.ContainsKey($rpName)) { return }
+        $beh = $inlineRp[$rpName].Behavior
+        foreach ($it in $inlineRp[$rpName].Items) {
+            if (-not $it -or $it.StartsWith('#')) { continue }
+            if ($beh -eq 'domain') {
+                if ($it.StartsWith('+.')) { Add-SrRule "DOMAIN-SUFFIX,$($it.Substring(2)),$target" }
+                elseif ($it.StartsWith('.')) { Add-SrRule "DOMAIN-SUFFIX,$($it.Substring(1)),$target" }
+                else { Add-SrRule "DOMAIN,$it,$target" }
+            } else {
+                $parts = @($it -split ',')
+                if ($parts.Count -ge 2) {
+                    $rt = $parts[0].Trim(); $rv = $parts[1].Trim()
+                    if ($rt -in 'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD') { Add-SrRule "$rt,$rv,$target" }
+                    elseif ($rt -in 'IP-CIDR', 'IP-CIDR6') { Add-SrRule "$rt,$rv,$target,no-resolve" }
+                }
+            }
+        }
+    }
+
+    $srRules.Add("# 1. Claude 全链路与 Persona KYC（锁死走 $claudeTarget，首项 REJECT 防漏）")
+    foreach ($cn in 'claude-core', 'claude-only') {
+        $t = if ($ruleSetTargetMap.ContainsKey($cn)) { $ruleSetTargetMap[$cn] } else { $claudeTarget }
+        Expand-InlineRpToSr $cn $t
+    }
+    Add-SrRule "RULE-SET,https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/Anthropic/Anthropic.list,$claudeTarget"
+    Add-SrRule "IP-CIDR,160.79.104.0/21,$claudeTarget,no-resolve"
+    Add-SrRule "IP-CIDR6,2607:6bc0::/32,$claudeTarget,no-resolve"
+
+    $srRules.Add('# 2. Google 全系（Gemini / AI Studio / YouTube / 登录统一走 AI 组，防账号送中与关联）')
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/Google/Google.list,AI'
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/YouTube/YouTube.list,AI'
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/Gemini/Gemini.list,AI'
+
+    $srRules.Add('# 3. AI 核心清单、海外 KYC 核验与验证码/支付环境')
+    foreach ($an in 'ai-core', 'ai-other') {
+        $t = if ($ruleSetTargetMap.ContainsKey($an)) { $ruleSetTargetMap[$an] } else { 'AI' }
+        Expand-InlineRpToSr $an $t
+    }
+    if ($inlineRp.ContainsKey('ai-auth')) {
+        $t = if ($ruleSetTargetMap.ContainsKey('ai-auth')) { $ruleSetTargetMap['ai-auth'] } else { $claudeTarget }
+        Expand-InlineRpToSr 'ai-auth' $t
+    }
+
+    $srRules.Add('# 4. 模型仓库与宽泛客服插件分流去「其他」组（防耗尽高倍率 AI 节点流量），其余主流海外 AI 进 AI 组')
+    Expand-InlineRpToSr 'ai-exclude' $(if ($ruleSetTargetMap.ContainsKey('ai-exclude')) { $ruleSetTargetMap['ai-exclude'] } else { '其他' })
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/OpenAI/OpenAI.list,AI'
+    foreach ($aiDom in 'openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'perplexity.ai', 'pplx.ai', 'x.ai', 'grok.com', 'mistral.ai', 'poe.com', 'cohere.com', 'groq.com', 'cursor.sh', 'cursor.com', 'midjourney.com', 'elevenlabs.io', 'openrouter.ai', 'together.ai', 'replicate.com') {
+        Add-SrRule "DOMAIN-SUFFIX,$aiDom,AI"
+    }
+
+    $srRules.Add('# 5. 局域网、广告拦截与国内外通用分流（Loyalsoldier Surge/Shadowrocket 规则集）')
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/private.txt,DIRECT'
+    if ($adBlockDefaultReject) {
+        Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/reject.txt,广告拦截'
+    } else {
+        $srRules.Add('# 广告拦截默认关闭（与桌面端 PASS 一致；如需开启请取消下一行注释）')
+        $srRules.Add('# RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/reject.txt,REJECT')
+    }
+    Add-SrRule 'DOMAIN-SUFFIX,bing.com,其他'
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/proxy.txt,其他'
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/direct.txt,DIRECT'
+    Add-SrRule 'LAN,DIRECT,no-resolve'
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/telegramcidr.txt,其他,no-resolve'
+    Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/cncidr.txt,DIRECT,no-resolve'
+    Add-SrRule 'GEOIP,CN,DIRECT'
+    Add-SrRule 'FINAL,其他,dns-failed'
+
+    $srHeader = @(
+        '# Shadowrocket（iOS 小火箭）AI 防封控与防泄露分流配置（由 Setup-ClashAI.ps1 自动导出）'
+        '# 用法：'
+        '#   1. 在 Shadowrocket 首页导入你的机场订阅链接；'
+    )
+    if ($chainedList.Count -gt 0) {
+        $srHeader += "#   2. 打开同目录的 Shadowrocket-ChainNodes.txt，复制里面的独享落地节点链接导入 Shadowrocket，点节点右侧 (i) →「代理通过 (Proxy Via)」选「$frontGroupName」；"
+        $srHeader += "#   3. 导入并启用本配置文件（配置 → 使用配置），在首页全局路由保持「配置（Config）」，并到策略组给「$frontGroupName」$(if ($hasClaudeGroup) { '、「Claude」' } else { '' })和「AI」选好节点。"
+    } else {
+        $srHeader += '#   2. 导入并启用本配置文件（配置 → 使用配置），首页全局路由选「配置（Config）」，并到策略组给「AI」选一个非香港节点（默认停在 REJECT 防漏）。'
+    }
+
+    $srText = @(
+        ($srHeader -join "`n")
+        ''
+        '[General]'
+        'bypass-system = true'
+        'skip-proxy = 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local, captive.apple.com'
+        'tun-excluded-routes = 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 255.255.255.255/32'
+        'dns-server = https://223.5.5.5/dns-query, https://1.12.12.12/dns-query'
+        'fallback-dns-server = https://1.1.1.1/dns-query#proxy, https://8.8.8.8/dns-query#proxy'
+        'ipv6 = false'
+        'prefer-ipv6 = false'
+        'dns-direct-system = false'
+        'icmp-auto-reply = true'
+        'always-reject-url-rewrite = false'
+        'private-ip-answer = true'
+        'dns-direct-fallback-proxy = true'
+        'block-quic = all-proxy'
+        'always-real-ip = *.lan, *.local, *.localdomain, *.home.arpa, *.localhost, time.apple.com, *.ntp.org.cn, *.pool.ntp.org, captive.apple.com, detectportal.firefox.com, *.msftconnecttest.com, *.msftncsi.com, stun.*.*, localhost.ptlogin2.qq.com'
+        'udp-policy-not-supported-behaviour = REJECT'
+        ''
+        '[Proxy Group]'
+        ($srGroups -join "`n")
+        ''
+        '[Rule]'
+        ($srRules -join "`n")
+    ) -join "`n"
+    $srText += "`n"
+
+    $srPath = Join-Path $resolvedOut 'Shadowrocket-AI.conf'
+    Write-Text $srPath $srText
+
+    $chainTxtPath = ''
+    if ($chainedList.Count -gt 0) {
+        $uriLines = New-Object System.Collections.Generic.List[string]
+        $uriLines.Add('# Shadowrocket 链式代理（Proxy Via / 代理通过）独享落地节点导入清单')
+        $uriLines.Add('# 注意：此文件包含你的私有节点凭证，请勿上传到公开仓库！')
+        $uriLines.Add('# 操作步骤：')
+        $uriLines.Add('#   1. 全选复制下方节点链接，打开 Shadowrocket 会自动弹窗批量导入；')
+        $uriLines.Add("#   2. 导入并启用 Shadowrocket-AI.conf 后，点每个落地节点右侧的 (i) →「代理通过 (Proxy Via)」→ 选择「$frontGroupName」保存；")
+        $uriLines.Add("#   3. 在 Shadowrocket 首页给「$frontGroupName」选一个机场高速节点$(if ($hasClaudeGroup) { '，给「Claude」组选落地节点' } else { '' })，即可在手机上复刻桌面端链式代理！")
+        $uriLines.Add('')
+        foreach ($cn in $chainedList) {
+            $u = Convert-ProxyFieldsToUri $cn.Fields
+            if ($u) { $uriLines.Add($u) }
+            else { $uriLines.Add("# 节点 $($cn.Name)（类型 $($cn.Fields['type'])）不支持自动转链接，请在 Shadowrocket 手动添加并设「代理通过 → $frontGroupName」") }
+        }
+        $chainTxtPath = Join-Path $resolvedOut 'Shadowrocket-ChainNodes.txt'
+        Write-Text $chainTxtPath (($uriLines -join "`n") + "`n")
+    }
+
+    Say "已导出移动端配置到 $resolvedOut ：" 'Green'
+    Say "  - Clash Mi / FlClash / CMFA（含全部内联节点$(if ($chainedList.Count -gt 0) { '与链式代理' } else { '' })，直接导入即用）：$clashMiPath" 'Green'
+    Say "  - Shadowrocket 分流配置（自动禁 QUIC、防 DNS 泄露$(if ($hasClaudeGroup) { '、Claude 锁死组' } else { '' })）：$srPath" 'Green'
+    if ($chainTxtPath) {
+        Say "  - Shadowrocket 链式落地节点一键导入链接（含私人密钥，勿公开）：$chainTxtPath" 'Yellow'
+    }
+}
 function Get-DualExitState {
     $merge = Join-Path $VergeDir 'profiles\Merge.yaml'
     if (-not (Test-Path $merge)) { return $null }
@@ -422,6 +1391,18 @@ function Invoke-Verify {
         Mark '失败' '当前启用的配置' ("当前是「{0}」，不是「组合配置」或「安全直连」，分流与防泄露规则未生效：请到订阅页启用「组合配置」" -f $(if ($curSub -and $curSub.Name) { $curSub.Name } else { $curUid }))
     }
     if (-not $isSafeDirect) {
+        $claudeNow = Get-MihomoGroupNow 'Claude'
+        if ($claudeNow) {
+            if ($claudeNow -eq 'REJECT') { Mark '失败' 'Claude 专属组选的节点' 'Claude 组还停在「拒绝」：到 Clash Verge 代理页给 Claude 组选一个链式落地节点' }
+            else { Mark '信息' 'Claude 专属组选的节点' $claudeNow }
+        }
+        foreach ($fg in '链式前置', 'Claude 前置入口') {
+            $fgNow = Get-MihomoGroupNow $fg
+            if ($fgNow) {
+                if ($fgNow -eq 'REJECT') { Mark '失败' "「$fg」选的中转节点" "「$fg」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点" }
+                else { Mark '信息' "「$fg」选的中转节点" $fgNow }
+            }
+        }
         $aiNow = Get-MihomoGroupNow 'AI'
         if (-not $aiNow) { Mark '跳过' 'AI 组选的节点' '读不到：Clash 没在运行，或者当前配置不是「组合配置」' }
         elseif ($aiNow -eq 'REJECT') { Mark '失败' 'AI 组选的节点' 'AI 组还停在「拒绝」：到 Clash Verge 的代理页给 AI 组选一个节点' }
@@ -627,7 +1608,16 @@ try {
         throw "找不到 Clash Verge 的配置目录 $VergeDir。请先安装 Clash Verge Rev 并至少打开一次；用别的管理员账户运行也会这样。"
     }
     if ($Verify) { $vOk = Invoke-Verify; Pause-End; if (-not $vOk) { exit 1 }; return }
-    if ($UpdateNodes) { Invoke-UpdateNodes; Pause-End; return }
+    if ($UpdateNodes) {
+        Invoke-UpdateNodes
+        if ($ExportMobile) { Invoke-ExportMobile $ExportMobile }
+        Pause-End; return
+    }
+    $setupBound = @('DryRun', 'Subscriptions', 'AiKeywords', 'TimeZone', 'AdBlock', 'DualExit', 'DefaultAdapter', 'ClashAdapter', 'LanDns', 'ChainNodes', 'GameAccel', 'RestartClash', 'SkipSystem') | Where-Object { $PSBoundParameters.ContainsKey($_) }
+    if ($ExportMobile -and $setupBound.Count -eq 0) {
+        Invoke-ExportMobile $ExportMobile
+        Pause-End; return
+    }
     if (-not $DryRun -and -not $SkipSystem -and -not (Test-Admin)) { throw '请用管理员 PowerShell 运行（改时区、对时、网卡设置需要管理员）；只想预览就加 -DryRun。' }
 
     Say '=== Clash Verge 分流配置：安全连接 AI、合理分流、安全连接代理 ===' 'Cyan'
@@ -740,6 +1730,32 @@ try {
         if ($LanDns -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { throw "局域网 DNS「$LanDns」不是 IPv4 地址。" }
     }
 
+    # 6. 链式代理（dialer-proxy）独享落地节点与 Claude 专属隔离组
+    $existingCombPath = Find-CombinedProfilePath
+    $existingChains = @(Get-ExistingChainNodes $existingCombPath '链式前置')
+    if (-not $PSBoundParameters.ContainsKey('ChainNodes')) {
+        if (-not $Yes) {
+            Say ''
+            Say '链式代理（可选进阶）：有自建 VPS 或独享静态住宅节点时，可借机场节点做高速前置中转（dialer-proxy），目标网站看到的始终是独享落地 IP。'
+            if ($existingChains.Count -gt 0) {
+                $exNames = ($existingChains | ForEach-Object Name) -join '、'
+                $ChainNodes = Ask "检测到已有链式落地节点（$exNames）：回车保留（keep），输入 none 清除，或粘贴新节点链接/文件路径" 'keep'
+            } else {
+                $ChainNodes = Ask '链式落地节点（粘贴 vmess/vless/trojan/ss/hy2/socks5 链接或文件路径，多个用逗号隔开；没有就直接回车跳过）' ''
+            }
+        }
+    }
+    $resolvedChains = @(Resolve-ChainNodes $ChainNodes $existingCombPath)
+    $enableClaudeGroup = $false
+    if ($resolvedChains.Count -gt 0) {
+        if ($ClaudeGroup -eq 'on') { $enableClaudeGroup = $true }
+        elseif ($ClaudeGroup -eq 'off') { $enableClaudeGroup = $false }
+        elseif ($Yes) { $enableClaudeGroup = $true }
+        else {
+            $enableClaudeGroup = ((Ask-Choice '是否为链式落地节点单独建立「Claude」锁死组（Claude 全链路仅允许走该落地 IP，Google 与其他 AI 走 AI 组）？on / off' @('on', 'off') 'on') -eq 'on')
+        }
+    }
+
     # 汇总
     Say ''
     Say '=== 将要做的事 ===' 'Cyan'
@@ -750,6 +1766,9 @@ try {
         default { '否' }
     }
     Say ("  时区：{0}；广告拦截默认：{1}；双出口：{2}" -f $TimeZone, $AdBlock, $dualText)
+    if ($resolvedChains.Count -gt 0) {
+        Say ("  链式代理：{0}（经「链式前置」中转；独立 Claude 锁死组：{1}）" -f (($resolvedChains | ForEach-Object Name) -join '、'), $(if ($enableClaudeGroup) { '开启' } else { '关闭，并入 AI 组' }))
+    }
     if ($SkipSystem) { Say '  系统设置：按 -SkipSystem 不动' }
     else { Say '  系统设置：设时区与对时，并关闭物理网卡的 IPv6（防绕过 Clash 泄露与超时卡顿）' }
     if (-not $DryRun -and -not $Yes) {
@@ -768,26 +1787,50 @@ try {
     $use = '[' + (($chosen | ForEach-Object { YQ $_.Key }) -join ', ') + ']'
     $adProxies = if ($AdBlock -eq 'on') { '[REJECT, PASS]' } else { '[PASS, REJECT]' }
     if ($DualExit -eq 'split') {
-        $splitProxies = "# 双出口 split：显式双网卡直连出口，供「直连」fallback 组使用。`nproxies:`n  - name: 直连-默认`n    type: direct`n    interface-name: $(YQ $DefaultAdapter)`n  - name: 直连-备用`n    type: direct`n    interface-name: $(YQ $ClashAdapter)`n`n"
+        $splitProxyItems = "  - name: 直连-默认`n    type: direct`n    interface-name: $(YQ $DefaultAdapter)`n  - name: 直连-备用`n    type: direct`n    interface-name: $(YQ $ClashAdapter)`n"
         $splitGroup = "  # 直连层：优先走默认出口，拔线或断外网后 15 秒内自动切到备用网卡，恢复后自动切回。`n  - name: 直连`n    type: fallback`n    lazy: false`n    proxies: [直连-默认, 直连-备用]`n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'`n    expected-status: 200`n    interval: 15`n"
         $directTarget = '直连'
         $proxyDns = "['https://223.5.5.5/dns-query#直连-备用', 'https://1.12.12.12/dns-query#直连-备用']"
         $directDns = "['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
         $privateDns = "$(YQ "$LanDns#直连"), 'https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连'"
     } elseif ($DualExit -eq 'all') {
-        $splitProxies = ''
+        $splitProxyItems = ''
         $splitGroup = ''
         $directTarget = 'DIRECT'
         $proxyDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $directDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $privateDns = "$(YQ $LanDns), 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
     } else {
-        $splitProxies = ''
+        $splitProxyItems = ''
         $splitGroup = ''
         $directTarget = 'DIRECT'
         $proxyDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $directDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $privateDns = "'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
+    }
+    $chainProxyItems = if ($resolvedChains.Count -gt 0) { (($resolvedChains | ForEach-Object Yaml) -join "`n") + "`n" } else { '' }
+    if ($splitProxyItems -or $chainProxyItems) {
+        $topProxies = "proxies:`n${splitProxyItems}${chainProxyItems}`n"
+    } else {
+        $topProxies = ''
+    }
+    if ($resolvedChains.Count -gt 0) {
+        $qChainNames = ($resolvedChains | ForEach-Object { YQ $_.Name }) -join ', '
+        $frontGrp = "  # 链式前置入口：选一个高速机场节点给独享落地节点做中转（目标网站看到的仍是独享落地 IP；首项 REJECT 防漏）。`n  - name: 链式前置`n    type: select`n    proxies: [REJECT]`n    use: $use`n"
+        if ($enableClaudeGroup) {
+            $claudeGrp = "  # Claude 独占锁死组：仅允许走指定的链式独享落地节点或 REJECT，绝不回退到共享机场节点。`n  - name: Claude`n    type: select`n    proxies: [$qChainNames, REJECT]`n"
+            $chainGroups = $claudeGrp + $frontGrp
+            $aiProxies = "[REJECT, Claude, $qChainNames]"
+            $claudeTarget = 'Claude'
+        } else {
+            $chainGroups = $frontGrp
+            $aiProxies = "[REJECT, $qChainNames]"
+            $claudeTarget = 'AI'
+        }
+    } else {
+        $chainGroups = ''
+        $aiProxies = '[REJECT]'
+        $claudeTarget = 'AI'
     }
     if ($GameAccel) {
         $gameGroup = "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。`n  - name: 游戏防串流`n    type: select`n    proxies: [REJECT, $directTarget]`n"
@@ -797,9 +1840,9 @@ try {
         $gameRules = ''
     }
     function Expand-Shared([string]$t) {
-        return $t.Replace('{{SHARED_AI_CORE}}', $SharedRulesAndDns.AiCore.TrimEnd()).Replace('{{SHARED_AI_EXCLUDE}}', $SharedRulesAndDns.AiExclude.TrimEnd()).Replace('{{SHARED_FAKE_IP_FILTER}}', $SharedRulesAndDns.FakeIpFilter.TrimEnd()).Replace('{{SHARED_SNIFFER}}', $SharedRulesAndDns.Sniffer.TrimEnd())
+        return $t.Replace('{{SHARED_CLAUDE_CORE}}', $SharedRulesAndDns.ClaudeCore.TrimEnd()).Replace('{{SHARED_AI_CORE}}', $SharedRulesAndDns.AiCore.TrimEnd()).Replace('{{SHARED_AI_EXCLUDE}}', $SharedRulesAndDns.AiExclude.TrimEnd()).Replace('{{SHARED_FAKE_IP_FILTER}}', $SharedRulesAndDns.FakeIpFilter.TrimEnd()).Replace('{{SHARED_SNIFFER}}', $SharedRulesAndDns.Sniffer.TrimEnd())
     }
-    $profileText = (Expand-Shared $Template).Replace('{{SPLIT_PROXIES}}', $splitProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{GAME_RULES}}', $gameRules).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{PRIVATE_DNS}}', $privateDns) + "`n"
+    $profileText = (Expand-Shared $Template).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{GAME_RULES}}', $gameRules).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{PRIVATE_DNS}}', $privateDns) + "`n"
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     if ($DualExit -ne 'no') {
@@ -842,6 +1885,7 @@ try {
         Move-Item $checkFile $preview -Force
         Move-Item $safeCheckFile $safePreview -Force
         Say "演练结束，生成的配置在 $preview 和 $safePreview，什么都没改。" 'Green'
+        if ($ExportMobile) { Invoke-ExportMobile $ExportMobile $preview }
         Pause-End; return
     }
     Remove-Item $checkFile, $safeCheckFile -ErrorAction SilentlyContinue
@@ -1033,6 +2077,8 @@ try {
     if ($cur -ge 0) { $plines[$cur] = "current: $uid" } else { $plines.Insert(0, "current: $uid") }
     Write-Text $pPath (($plines -join "`n") + "`n")
 
+    if ($ExportMobile) { Invoke-ExportMobile $ExportMobile "$VergeDir\profiles\$file" }
+
     if ($script:ReopenClash) {
         Invoke-ReopenClash
         if (Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue) {
@@ -1054,6 +2100,9 @@ try {
     elseif (-not $ClashDir -and (Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue)) { Say '  1. Clash Verge 在运行：到「订阅」页确认「组合配置」是当前配置（没有的话点一下它）。' }
     else { Say '  1. 打开 Clash Verge（会自动启用「组合配置」）。' }
     Say '  2. 马上到「代理」页，在 AI 组里选一个节点（AI 组默认是「拒绝」，不选的话 AI 与 Google 全系都连不上）。'
+    if ($resolvedChains.Count -gt 0) {
+        Say "     已配置链式代理：记得同时在「链式前置」组选一个高速机场中转节点$(if ($enableClaudeGroup) { '，并在「Claude」组确认选好独享落地节点' } else { '' })。" 'Cyan'
+    }
     Say '     「其他」组选日常代理节点即可（Google / Gemini 与 Cloudflare 验证码已归入 AI 组，「其他」组选低倍率或香港节点也不影响 AI）。'
     if (-not $ClashDir -and $tunNow -and $tunNow.Status -eq 'Up') { Say '  3. 确认首页的「虚拟网卡模式」（TUN）开着（现在是开的）。' }
     else { Say '  3. 回首页打开「虚拟网卡模式」（TUN；第一次会要求安装服务）。' }

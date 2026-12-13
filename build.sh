@@ -38,18 +38,23 @@ replace_tok() {
 
 build_all() {
     local out_dir=$1
-    local ai_core ai_exclude fake_ip_filter sniffer combined_tmpl safe_tmpl
+    local claude_core ai_core ai_exclude fake_ip_filter sniffer combined_tmpl safe_tmpl mobile_chain_pl
+    read_clean claude_core "$ROOT_DIR/src/yaml/claude-core.yaml"
     read_clean ai_core "$ROOT_DIR/src/yaml/ai-core.yaml"
     read_clean ai_exclude "$ROOT_DIR/src/yaml/ai-exclude.yaml"
     read_clean fake_ip_filter "$ROOT_DIR/src/yaml/fake-ip-filter.yaml"
     read_clean sniffer "$ROOT_DIR/src/yaml/sniffer.yaml"
     read_clean combined_tmpl "$ROOT_DIR/src/yaml/combined.tmpl.yaml"
     read_clean safe_tmpl "$ROOT_DIR/src/yaml/safe-direct.tmpl.yaml"
+    read_clean mobile_chain_pl "$ROOT_DIR/src/sh/mobile_chain.pl"
 
     # 1. 生成 Combined-Profile.template.yaml（手动配置模板）
     local manual_comb_hdr manual_comb_prov manual_chain_grp manual_game_grp manual_game_rules comb_manual
     IFS= read -r -d '' manual_chain_grp <<'EOF' || true
-  # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，首项 REJECT 防漏
+  # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，并可单独建 Claude 锁死组（含 REJECT 防漏）
+  # - name: Claude
+  #   type: select
+  #   proxies: [自建落地, REJECT]
   # - name: 链式前置
   #   type: select
   #   proxies: [REJECT]
@@ -120,15 +125,18 @@ EOF
 
     replace_tok "$combined_tmpl" '{{BUILD_COMBINED_HEADER}}' "$manual_comb_hdr"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{BUILD_COMBINED_PROVIDERS}}' "$manual_comb_prov"; comb_manual=$REPLY_STR
-    replace_tok "$comb_manual" '{{MANUAL_CHAIN_GROUP}}' "$manual_chain_grp"; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{CHAIN_GROUPS}}' "$manual_chain_grp"; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{AI_PROXIES}}' '[REJECT]'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{USE}}' '[订阅A, 订阅B]'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AI_FILTER}}' "'新加坡|狮城|台湾|日本|韩国|美国|加拿大|英国|德国|法国|荷兰|澳大利亚|Singapore|Taiwan|Japan|Korea|United States|USA|Canada|United Kingdom|Germany|France|Netherlands|Australia'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AI_EXCLUDE}}' "'香港|澳门|中国|俄罗斯|伊朗|朝鲜|Hong Kong|HongKong|Macau|China|Russia'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AD_PROXIES}}' '[PASS, REJECT]'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{GAME_GROUP}}' "$manual_game_grp"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SPLIT_GROUP}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{SHARED_CLAUDE_CORE}}' "$claude_core"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_AI_CORE}}' "$ai_core"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_AI_EXCLUDE}}' "$ai_exclude"; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{CLAUDE_TARGET}}' 'AI'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{DIRECT_TARGET}}' 'DIRECT'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{GAME_RULES}}' "$manual_game_rules"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; comb_manual=$REPLY_STR
@@ -153,6 +161,7 @@ EOF
     replace_tok "$safe_manual" '{{SAFE_GROUP}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{AD_PROXIES}}' '[PASS, REJECT]'; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_TARGET}}' 'DIRECT'; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{SHARED_CLAUDE_CORE}}' "$claude_core"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_AI_CORE}}' "$ai_core"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_AI_EXCLUDE}}' "$ai_exclude"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_RULE_PROXY}}' ''; safe_manual=$REPLY_STR
@@ -167,8 +176,7 @@ EOF
         local gen_name=$1 hdr s_hdr
         hdr="# 组合配置（由 ${gen_name} 生成）：订阅只当节点来源；三层 DNS / AI / 其他 各选各的节点。"$'\n'"# 端口和 TUN 由 Clash Verge 的基础设置提供，这里不写。"
         replace_tok "$combined_tmpl" '{{BUILD_COMBINED_HEADER}}' "$hdr"; SCRIPT_COMB=$REPLY_STR
-        replace_tok "$SCRIPT_COMB" '{{BUILD_COMBINED_PROVIDERS}}' $'{{SPLIT_PROXIES}}proxy-providers:\n{{PROVIDERS}}'; SCRIPT_COMB=$REPLY_STR
-        replace_tok "$SCRIPT_COMB" '{{MANUAL_CHAIN_GROUP}}' ''; SCRIPT_COMB=$REPLY_STR
+        replace_tok "$SCRIPT_COMB" '{{BUILD_COMBINED_PROVIDERS}}' $'{{TOP_PROXIES}}proxy-providers:\n{{PROVIDERS}}'; SCRIPT_COMB=$REPLY_STR
 
         s_hdr="# 安全直连（由 ${gen_name} 生成）：不使用代理节点（例如离开校园网、热点关闭或不想耗代理流量时用），必须保持「规则」模式并开着 TUN。"$'\n'"# 高风控服务（AI 本体、海外 KYC、Google 全系、Copilot 接口）在 DNS 与连接两层直接 REJECT；普通必应搜索与验证码/Apple ID 正常直连。"$'\n'"# 注意：不要切到 Clash Verge 首页的「直连（Direct）」模式——Mihomo 的 Direct 模式会跳过所有规则，拦不住任何请求。"
         replace_tok "$safe_tmpl" '{{BUILD_SAFE_HEADER}}' "$s_hdr"; SCRIPT_SAFE=$REPLY_STR
@@ -181,6 +189,9 @@ EOF
     printf -v ps1_block '%s' \
 "# ───────────── 共享配置片段与模板（由 build.sh 从 src/yaml/ 单一信源注入） ─────────────
 \$SharedRulesAndDns = @{
+    ClaudeCore = @'
+${claude_core}
+'@
     AiCore = @'
 ${ai_core}
 '@
@@ -219,6 +230,11 @@ ${SCRIPT_SAFE}
         # 使用 read -r -d '' 读取 here-doc，兼容 macOS 自带 Bash 3.2（避免 $(cat <<'YAML' ...) 在含括号时触发旧解析器 bug）
         printf -v sh_block '%s' \
 "# ───────────── 共享配置片段与模板（由 build.sh 从 src/yaml/ 单一信源注入） ─────────────
+IFS= read -r -d '' SHARED_CLAUDE_CORE <<'YAML' || true
+${claude_core}
+YAML
+SHARED_CLAUDE_CORE=\${SHARED_CLAUDE_CORE%\$'\\n'}
+
 IFS= read -r -d '' SHARED_AI_CORE <<'YAML' || true
 ${ai_core}
 YAML
@@ -239,8 +255,14 @@ ${sniffer}
 YAML
 SHARED_SNIFFER=\${SHARED_SNIFFER%\$'\\n'}
 
+IFS= read -r -d '' MOBILE_CHAIN_PL <<'PERL' || true
+${mobile_chain_pl}
+PERL
+MOBILE_CHAIN_PL=\${MOBILE_CHAIN_PL%\$'\\n'}
+
 expand_shared() {
-    replace_tok \"\$1\" '{{SHARED_AI_CORE}}' \"\$SHARED_AI_CORE\"
+    replace_tok \"\$1\" '{{SHARED_CLAUDE_CORE}}' \"\$SHARED_CLAUDE_CORE\"
+    replace_tok \"\$REPLY_STR\" '{{SHARED_AI_CORE}}' \"\$SHARED_AI_CORE\"
     replace_tok \"\$REPLY_STR\" '{{SHARED_AI_EXCLUDE}}' \"\$SHARED_AI_EXCLUDE\"
     replace_tok \"\$REPLY_STR\" '{{SHARED_FAKE_IP_FILTER}}' \"\$SHARED_FAKE_IP_FILTER\"
     replace_tok \"\$REPLY_STR\" '{{SHARED_SNIFFER}}' \"\$SHARED_SNIFFER\"
@@ -292,7 +314,7 @@ run_validations() {
         "$ROOT_DIR/build.sh"
         "$ROOT_DIR/README.md"
     )
-    for f in "$ROOT_DIR"/src/yaml/*.yaml "$ROOT_DIR"/src/sh/*.sh "$ROOT_DIR"/src/ps1/*.ps1; do
+    for f in "$ROOT_DIR"/src/yaml/*.yaml "$ROOT_DIR"/src/sh/*.sh "$ROOT_DIR"/src/sh/*.pl "$ROOT_DIR"/src/ps1/*.ps1; do
         [[ -f $f ]] && no_bom_files+=("$f")
     done
     if [[ -d $ROOT_DIR/.github ]]; then
@@ -312,20 +334,28 @@ run_validations() {
         fi
     done
 
-    # 2. Bash 语法检查
+    # 2. Bash 与内嵌 Perl 语法检查
     for f in "$ROOT_DIR/build.sh" "$target_dir/setup-clash-ai.sh" "$target_dir/setup-clash-ai-macos.sh"; do
         if ! bash -n "$f"; then
             echo "[失败] bash -n 语法检查未通过：$f" >&2
             fail=1
         fi
     done
+    if command -v perl >/dev/null 2>&1 && [[ -f $ROOT_DIR/src/sh/mobile_chain.pl ]]; then
+        if ! perl -c "$ROOT_DIR/src/sh/mobile_chain.pl" >/dev/null 2>&1; then
+            echo "[失败] perl -c 语法检查未通过：src/sh/mobile_chain.pl" >&2
+            perl -c "$ROOT_DIR/src/sh/mobile_chain.pl" >&2 || true
+            fail=1
+        fi
+    fi
 
-    # 3. macOS Bash 3.2 兼容性扫描（剥离 YAML here-doc 后扫描禁止出现的 Bash 4+ 语法与 GNU 专属参数）
+    # 3. macOS Bash 3.2 兼容性扫描（剥离 YAML / PERL here-doc 后扫描禁止出现的 Bash 4+ 语法与 GNU 专属参数）
     local stripped
     stripped=$(awk '
-        /^IFS= read -r -d \x27\x27 .* <<\x27YAML\x27/ { skip=1; next }
-        skip && /^YAML$/ { skip=0; next }
-        !skip { print NR ":" $0 }
+        /^IFS= read -r -d \x27\x27 .* <<\x27YAML\x27/ { skip="YAML"; next }
+        /^IFS= read -r -d \x27\x27 .* <<\x27PERL\x27/ { skip="PERL"; next }
+        skip != "" && $0 == skip { skip=""; next }
+        skip == "" { print NR ":" $0 }
     ' "$target_dir/setup-clash-ai-macos.sh")
 
     local -a bad_patterns=(

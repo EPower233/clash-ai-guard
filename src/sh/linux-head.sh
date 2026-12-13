@@ -5,12 +5,16 @@
 # 用法（用普通用户运行，不要加 sudo；需要 root 的步骤脚本会自己调用 sudo）：
 #   bash setup-clash-ai.sh                交互式配置：启动时逐项选择
 #   bash setup-clash-ai.sh --update-nodes Clash Verge 更新订阅后，原地刷新「组合配置」里的内联节点（不需要 sudo）
+#   bash setup-clash-ai.sh --export-mobile ./mobile 从已有「组合配置」导出手机端 Clash Mi 与 Shadowrocket 配置（不需要 sudo）
 #   bash setup-clash-ai.sh --dry-run      只生成并检查配置、预览各层节点，不改任何东西
 #   bash setup-clash-ai.sh --verify       配好之后跑一遍验证清单
 # 每个选项也可以用参数直接给出，给了就不再问，例如：
 #   bash setup-clash-ai.sh --subscriptions all --ai-keywords ';GPT' --timezone Asia/Singapore --adblock off --dual-exit no --yes
 # 其他参数：
-#   --dual-exit no|all|split  双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址
+#   --chain-nodes 链接/文件/keep  链式代理独享落地节点（支持 vmess/vless/trojan/ss/hy2/socks5 链接、文件路径，或 keep 保留已有节点）
+#   --claude-group auto|on|off    有链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启）
+#   --export-mobile 目录          导出手机端配置（ClashMi-Mobile.yaml 与 Shadowrocket-AI.conf）到指定目录
+#   --dual-exit no|all|split      双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址
 #   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组防漏钩封号
 #   --restart-clash           由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
 #   --clash-dir 目录          Clash Verge 配置目录不在默认位置时

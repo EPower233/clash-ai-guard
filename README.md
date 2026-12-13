@@ -32,6 +32,8 @@
 
 日后在 Clash Verge「订阅」页更新了机场订阅，运行脚本加 `-UpdateNodes`（Windows）或 `--update-nodes`（macOS / Linux，不需要管理员或 `sudo`）即可把最新节点同步进「组合配置」。
 
+想把配好的分流（含链式代理节点）复用到手机上的 **Clash Mi / FlClash / CMFA** 或 **iOS Shadowrocket（小火箭）**：运行脚本加 `-ExportMobile .\mobile`（Windows）或 `--export-mobile ./mobile`（macOS / Linux，不需要管理员或 `sudo`），详见[手机多设备复用](#手机多设备复用clash-mi--shadowrocket)。
+
 只想先看看会生成什么、不改任何东西：Windows 加 `-DryRun`，macOS / Linux 加 `--dry-run`。
 
 ---
@@ -81,8 +83,11 @@ flowchart LR
 | 时区 | 新加坡 | `-TimeZone 'Singapore Standard Time'` / `--timezone Asia/Singapore` |
 | 广告拦截默认开不开 | off | `-AdBlock` / `--adblock` |
 | 双出口 | no | `-DualExit no\|all\|split` / `--dual-exit`，见[双出口](#双出口可选) |
+| 链式代理独享落地节点（可选，填分享链接、文件路径或 `keep`） | 无（已有则默认 `keep`） | `-ChainNodes` / `--chain-nodes` |
+| 有链式节点时是否单独建 `Claude` 锁死组 | auto（有链式节点默认开启） | `-ClaudeGroup auto\|on\|off` / `--claude-group` |
 
 其他参数：
+- `-ExportMobile <目录>` / `--export-mobile <目录>`：从「组合配置」一键导出手机端 `ClashMi-Mobile.yaml` 与 `Shadowrocket-AI.conf`（有链式落地节点时同步导出 `Shadowrocket-ChainNodes.txt`）；可单独运行（无需管理员 / `sudo`，也不用退出 Clash Verge），也可与 `-UpdateNodes` 或完整安装搭配使用。
 - `-GameAccel` / `--game-accel`：兼容雷神、UU 等 WFP 内核驱动网游加速器——将 TUN 的 `strict-route` 设为 `false`（消除内核过滤抢流导致的 `Permission denied: getsockopt`），并加入「游戏防串流」策略组（默认 `REJECT`），防止忘开加速器或漏钩时联机流量误走共享机场 IP 触发封号。
 - `-UpdateNodes` / `--update-nodes`：在 Clash Verge 更新机场订阅后，原地刷新「组合配置」里的内联节点（不需要管理员 / `sudo`，也不用重答问题）。
 - `-Yes` / `--yes`：执行前不再确认。
@@ -143,6 +148,36 @@ flowchart LR
 Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络；不想这样，就把其他 Wi-Fi 改成手动连接。
 
 验证时，all 模式检查默认出口基本不发数据；split 模式会分别下载 1 MB，看代理流量和直连流量各从哪块网卡进来，会用掉 Clash 出口约 1 MB 流量。
+
+## 手机多设备复用（Clash Mi / Shadowrocket）
+
+桌面端的「组合配置」针对电脑做了网卡绑定（`interface-name`）、内联 `proxy-providers`、进程名规则（`PROCESS-NAME`）、固定本地 DNS 端口与校园网/局域网专属 DNS，直接拷到手机客户端往往导入报错或在蜂窝数据下断网；而 iOS 的 Shadowrocket 使用的是 Surge 体系的 `.conf` 语法，无法直接导入 Mihomo YAML。
+
+脚本内置了一键移动端转换导出器（无需管理员 / `sudo`，不会关闭或打断正在运行的 Clash Verge；**注意导出产物内含你的机场与私人节点密钥，请存放在公开 Git 仓库以外的本地目录**）：
+
+```powershell
+# Windows（也可加 -UpdateNodes 先刷新订阅节点再导出）
+powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -ExportMobile C:\path\to\mobile-export
+```
+
+```bash
+# macOS / Linux
+bash setup-clash-ai-macos.sh --export-mobile ~/Desktop/mobile-export
+bash setup-clash-ai.sh --export-mobile ~/mobile-export
+```
+
+导出目录会生成以下文件：
+
+1. **`ClashMi-Mobile.yaml`（推荐：适用于 iOS / Android 的 Clash Mi、FlClash、Clash Meta for Android）**
+   - 自动将所有内联 `proxy-providers` 与链式落地节点（`dialer-proxy`）扁平化合并到顶层 `proxies:`，按桌面端完全相同的筛选规则展开各策略组，剥离桌面网卡绑定、进程规则、`IP-ASN`（避免手机首次启动缺 `ASN.mmdb` 报错）及校园网专属内网 DNS，并通过本地 `verge-mihomo -t` 内核校验。
+   - **导入方法**：通过 AirDrop / 局域网 / 文件传输发到手机 → 在 **Clash Mi** 选择从本地文件导入该 YAML 并启用 → 到策略组给 **AI**（及配了链式代理时的 **链式前置 / Claude**）选好节点即可，Wi-Fi 与 5G 蜂窝网络无缝切换。
+2. **`Shadowrocket-AI.conf`（适用于 iOS 小火箭 Shadowrocket）**
+   - 自动将你的内联规则集（Claude、Persona/SheerID 等海外 KYC、Google 全系、验证码与模型源分流）加上经过校验的 Shadowrocket 远程规则集转换为原生 `.conf`，内置 `block-quic = all-proxy`（自动禁代理流量 QUIC）、`ipv6 = false`、国内加密 DoH + `#proxy` 远端加密 DoH 防 DNS 泄露，以及首项 `REJECT` 失效保护策略组。
+   - **导入方法**：
+     1. 先在 Shadowrocket 首页导入你的机场订阅链接；
+     2. 若桌面端配了链式独享落地节点，打开同目录自动生成的 **`Shadowrocket-ChainNodes.txt`**，全选复制里面的节点链接打开 Shadowrocket 批量导入；
+     3. 把 `Shadowrocket-AI.conf` 发到 iPhone 导入 Shadowrocket，点该配置选「使用配置」，首页「全局路由」保持 **配置（Config）**；
+     4. （仅链式代理需要）在 Shadowrocket 节点列表点每个独享落地节点右侧的 `ⓘ` → **代理通过（Proxy Via）** → 选择前置策略组（如 `链式前置`）保存，最后在首页给前置组、`Claude`（若有）和 `AI` 组选好节点即可。
 
 ## 浏览器防泄露
 
@@ -249,10 +284,11 @@ Clash 出口是 Wi-Fi 时，它断开后可能自动连上别的已保存网络�
      Disable-NetAdapterBinding -Name 'Clash 出口网卡名' -ComponentID ms_tcpip6
      ```
 
-6. **进阶：自建 / 静态独享落地节点 + 链式代理（`dialer-proxy`）与独立 `Claude` 组**（可选）：
-   - 自建 VPS 或静态独享住宅 IP 直连回国线路差、晚高峰加载大型前端静态资源（如 `assets-proxy.anthropic.com`）卡死时，可在组合配置的 `proxies:` 里定义该落地节点并加上 `dialer-proxy: 链式前置`（写法见 [`Combined-Profile.template.yaml`](Combined-Profile.template.yaml) 顶部注释），再建一个 `链式前置` 策略组（`type: select`，`proxies: [REJECT]`，`use: [订阅A, ...]`）选低倍率就近机场节点中转——这样链路走「本机 → 机场高速中转 → 独享落地 → 目标网站」，既消除直连丢包卡顿，目标网站看到的最终出口也 100% 锁定在你的独享 IP。
-   - 若不想让吃大流量的 Google / YouTube 消耗独享落地流量，可单独建一个 `Claude` 组（`proxies: [自建落地, REJECT]`，不含任何机场节点以保证断链即断流绝不漏 IP），把 `anthropic` / `claude` / `withpersona` / `challenges.cloudflare.com` 相关规则与 `nameserver-policy` 指向 `Claude`，其余 Google / Gemini / ChatGPT 继续走 `AI` 组（也可在 `AI` 组 `proxies: [REJECT, Claude, ...]` 留个入口按需临时切同 IP）。
-   - `-UpdateNodes` / `--update-nodes` 仅原地替换 `proxy-providers` 下的机场 `payload:` 节点块，**不会覆盖**你手工添加的 `proxies:`、`dialer-proxy`、自定义策略组和规则（注意：不带 `--update-nodes` 完整重跑安装脚本则会按标准模板重新生成配置文件，完整重跑前注意从备份拷回自定义段）。
+6. **进阶：自建 / 静态独享落地节点 + 链式代理（`dialer-proxy`）与独立 `Claude` 组**（可选，脚本加 `-ChainNodes` / `--chain-nodes` 可一键生成）：
+   - **一键配置**：运行脚本时用 `-ChainNodes 'vmess://...,vless://...'`（或 `--chain-nodes 节点文件路径`，支持 `vmess` / `vless` / `trojan` / `ss` / `hysteria2` / `socks5`）即可自动写入带 `dialer-proxy: 链式前置` 的落地节点、「链式前置」中转组与默认开启的独立 `Claude` 锁死组（可用 `-ClaudeGroup off` / `--claude-group off` 改为只并入 `AI` 组）。日后重跑完整脚本时，交互模式默认 `keep`（命令行可传 `-ChainNodes keep` / `--chain-nodes keep`）自动保留已有链式落地节点。
+   - **手动写法原理**：自建 VPS 或静态独享住宅 IP 直连回国线路差、晚高峰加载大型前端静态资源（如 `assets-proxy.anthropic.com`）卡死时，可在组合配置的 `proxies:` 里定义该落地节点并加上 `dialer-proxy: 链式前置`（写法见 [`Combined-Profile.template.yaml`](Combined-Profile.template.yaml) 顶部注释），再建一个 `链式前置` 策略组（`type: select`，`proxies: [REJECT]`，`use: [订阅A, ...]`）选低倍率就近机场节点中转——这样链路走「本机 → 机场高速中转 → 独享落地 → 目标网站」，既消除直连丢包卡顿，目标网站看到的最终出口也 100% 锁定在你的独享 IP。
+   - 若不想让吃大流量的 Google / YouTube 消耗独享落地流量，可单独建一个 `Claude` 组（`proxies: [自建落地, REJECT]`，不含任何机场节点以保证断链即断流绝不漏 IP），把 `claude-core` / `geosite:anthropic` / `ai-auth` 相关规则与 `nameserver-policy` 指向 `Claude`，其余 Google / Gemini / ChatGPT 继续走 `AI` 组（在 `AI` 组 `proxies: [REJECT, Claude, ...]` 留入口可按需临时切同 IP）。
+   - `-UpdateNodes` / `--update-nodes` 仅原地替换 `proxy-providers` 下的机场 `payload:` 节点块，**不会覆盖**已有的 `proxies:`、`dialer-proxy`、自定义策略组和规则。
 
 7. **进阶：网游加速器（雷神 / UU 等）与 Minecraft / Hypixel 同开兼容及防串流封号**（可选，脚本加 `-GameAccel` / `--game-accel` 可一键配好）：
    - **三层常见冲突原因**：① Fake-IP 返回 `198.18.x.x` 假地址会让加速器的 WFP 进程驱动（如雷神 `nfwfp.sys`）认不出海外游戏服真实 IP 而**漏钩**，流量掉进 Clash「其他」层共享机场节点极易触发 Hypixel `Security Alert` 等异地共享 IP 封号；② 放行真实 IP 让加速器钩住后，Clash TUN 默认的 `strict-route: true` 会在 Windows WFP 内核层拦截被加速器拐出 `Mihomo` 网卡的连接，Java 直接报错 `java.net.SocketException: Permission denied: connect / getsockopt`（`WSAEACCES`）；③ Java 17+ 默认使用 IPv6 双栈 Socket（`::`），部分加速器本地中转端口仅监听 IPv4（如 `0.0.0.0:10908`）可能漏接。

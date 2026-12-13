@@ -2,7 +2,8 @@
 DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
 SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
 DEFAULT_IF='' CLASH_IF='' LAN_DNS='' CLASH_DIR='' MIHOMO=''
-SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0
+CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE=''
+SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
 
 usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
 
@@ -10,28 +11,31 @@ while (( $# )); do
     opt=$1 val='' has_val=0
     if [[ $opt == --*=* ]]; then val=${opt#*=}; opt=${opt%%=*}; has_val=1; fi
     case $opt in
-        --dry-run) DRY_RUN=1 ;;
+        --dry-run) DRY_RUN=1 FULL_SETUP_SET=1 ;;
         --verify) VERIFY=1 ;;
         --update-nodes) UPDATE_NODES=1 ;;
-        --skip-system) SKIP_SYSTEM=1 ;;
-        --game-accel) GAME_ACCEL=1 ;;
-        --restart-clash) RESTART_CLASH=1 ;;
+        --skip-system) SKIP_SYSTEM=1 FULL_SETUP_SET=1 ;;
+        --game-accel) GAME_ACCEL=1 FULL_SETUP_SET=1 ;;
+        --restart-clash) RESTART_CLASH=1 FULL_SETUP_SET=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--clash-dir|--mihomo)
+        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
             if (( ! has_val )); then
                 (( $# >= 2 )) || { echo "参数 $opt 后面要跟一个值" >&2; exit 2; }
                 val=$2; shift
             fi
             case $opt in
-                --subscriptions) SUBSCRIPTIONS=$val SUBSCRIPTIONS_SET=1 ;;
-                --ai-keywords) AI_KEYWORDS=$val AI_KEYWORDS_SET=1 ;;
-                --timezone) TIMEZONE=$val ;;
-                --adblock) ADBLOCK=$val ;;
-                --dual-exit) DUAL_EXIT=$val ;;
-                --default-if|--wired) DEFAULT_IF=$val ;;   # --wired / --wifi / --gateway 是兼容旧写法
-                --clash-if|--wifi) CLASH_IF=$val ;;
-                --lan-dns|--gateway) LAN_DNS=$val ;;
+                --subscriptions) SUBSCRIPTIONS=$val SUBSCRIPTIONS_SET=1 FULL_SETUP_SET=1 ;;
+                --ai-keywords) AI_KEYWORDS=$val AI_KEYWORDS_SET=1 FULL_SETUP_SET=1 ;;
+                --timezone) TIMEZONE=$val FULL_SETUP_SET=1 ;;
+                --adblock) ADBLOCK=$val FULL_SETUP_SET=1 ;;
+                --dual-exit) DUAL_EXIT=$val FULL_SETUP_SET=1 ;;
+                --default-if|--wired) DEFAULT_IF=$val FULL_SETUP_SET=1 ;;   # --wired / --wifi / --gateway 是兼容旧写法
+                --clash-if|--wifi) CLASH_IF=$val FULL_SETUP_SET=1 ;;
+                --lan-dns|--gateway) LAN_DNS=$val FULL_SETUP_SET=1 ;;
+                --chain-nodes) CHAIN_NODES=$val CHAIN_NODES_SET=1 FULL_SETUP_SET=1 ;;
+                --claude-group) CLAUDE_GROUP=$val FULL_SETUP_SET=1 ;;
+                --export-mobile) EXPORT_MOBILE=$val ;;
                 --clash-dir) CLASH_DIR=$val ;;
                 --mihomo) MIHOMO=$val ;;
             esac ;;
@@ -41,6 +45,7 @@ while (( $# )); do
 done
 [[ -z $ADBLOCK || $ADBLOCK == on || $ADBLOCK == off ]] || { echo '--adblock 只能是 on 或 off' >&2; exit 2; }
 [[ -z $DUAL_EXIT || $DUAL_EXIT =~ ^(no|all|split|yes)$ ]] || { echo '--dual-exit 只能是 no、all 或 split' >&2; exit 2; }
+[[ $CLAUDE_GROUP =~ ^(auto|on|off)$ ]] || { echo '--claude-group 只能是 auto、on 或 off' >&2; exit 2; }
 [[ $DUAL_EXIT == yes ]] && DUAL_EXIT=all
 
 VERGE_DIR=${CLASH_DIR:-$DEFAULT_VERGE_DIR}
@@ -268,6 +273,103 @@ group_now() {
     fi
 }
 GROUP_OTHER='%E5%85%B6%E4%BB%96'   # 「其他」URL 编码后的样子
+GROUP_CHAIN_FRONT='%E9%93%BE%E5%BC%8F%E5%89%8D%E7%BD%AE'
+GROUP_CLAUDE_FRONT='Claude%20%E5%89%8D%E7%BD%AE%E5%85%A5%E5%8F%A3'
+
+find_combined_profile_path() {
+    local cur_uid i first pfile=$VERGE_DIR/profiles.yaml
+    [[ -f $pfile ]] || return 0
+    read_subscriptions
+    cur_uid=$(trim "$(sed -n 's/^current:[[:space:]]*//p' "$pfile" 2>/dev/null | head -1)")
+    if [[ -n $cur_uid ]]; then
+        for i in "${!SUB_UID[@]}"; do
+            if [[ ${SUB_UID[i]} == "$cur_uid" && -n ${SUB_FILE[i]} && -f $VERGE_DIR/profiles/${SUB_FILE[i]} ]]; then
+                first=''; IFS= read -r first < "$VERGE_DIR/profiles/${SUB_FILE[i]}" || true
+                first=${first#$'\xef\xbb\xbf'}
+                if [[ $first == "$PROFILE_MARKER"* ]]; then
+                    printf '%s' "$VERGE_DIR/profiles/${SUB_FILE[i]}"
+                    return 0
+                fi
+            fi
+        done
+    fi
+    for i in "${!SUB_UID[@]}"; do
+        [[ ${SUB_TYPE[i]} == local && -n ${SUB_FILE[i]} && -f $VERGE_DIR/profiles/${SUB_FILE[i]} ]] || continue
+        first=''; IFS= read -r first < "$VERGE_DIR/profiles/${SUB_FILE[i]}" || true
+        first=${first#$'\xef\xbb\xbf'}
+        if [[ $first == "$PROFILE_MARKER"* ]]; then
+            printf '%s' "$VERGE_DIR/profiles/${SUB_FILE[i]}"
+            return 0
+        fi
+    done
+}
+
+export_mobile() {
+    local out_dir=$1 src_prof=${2:-} abs_out meta chain_cnt has_cg mihomo out
+    [[ -n $src_prof ]] || src_prof=$(find_combined_profile_path)
+    [[ -n $src_prof && -f $src_prof ]] || die '找不到已生成的「组合配置」：请先完整运行一次脚本生成组合配置，再导出移动端配置。'
+    command -v perl >/dev/null 2>&1 || die '导出移动端配置需要系统自带的 perl。'
+    mkdir -p "$out_dir" || die "无法创建导出目录：${out_dir}"
+    abs_out=$(cd "$out_dir" && pwd)
+    meta=$(perl -e "$MOBILE_CHAIN_PL" -- export-mobile "$src_prof" "$abs_out" "$SCRIPT_NAME") || exit 1
+    chain_cnt=${meta%% *}; has_cg=${meta#* }
+    mihomo=$(find_mihomo)
+    if [[ -n $mihomo ]]; then
+        out=$("$mihomo" -t -d "$VERGE_DIR" -f "$abs_out/ClashMi-Mobile.yaml" 2>&1)
+        [[ $out == *'test is successful'* ]] || die "导出的 ClashMi-Mobile.yaml 内核检查未通过："$'\n'"$out"
+    fi
+    say "已导出移动端配置到 ${abs_out} ：" "$GREEN"
+    say "  - Clash Mi / FlClash / CMFA（含全部内联节点$( (( chain_cnt > 0 )) && printf '与链式代理' )，直接导入即用）：${abs_out}/ClashMi-Mobile.yaml" "$GREEN"
+    say "  - Shadowrocket 分流配置（自动禁 QUIC、防 DNS 泄露$( (( has_cg )) && printf '、Claude 锁死组' )）：${abs_out}/Shadowrocket-AI.conf" "$GREEN"
+    if (( chain_cnt > 0 )); then
+        say "  - Shadowrocket 链式落地节点一键导入链接（含私人密钥，勿公开）：${abs_out}/Shadowrocket-ChainNodes.txt" "$YELLOW"
+    fi
+}
+
+ask_and_resolve_chain_nodes() {
+    CHAIN_NAMES_QUOTED='' CHAIN_NAMES_PLAIN='' CHAIN_YAML_ITEMS='' ENABLE_CLAUDE_GROUP=0
+    local ex_prof ex_names parsed l line_no=0 low_spec
+    ex_prof=$(find_combined_profile_path)
+    if (( ! CHAIN_NODES_SET && ! YES )); then
+        ex_names=''
+        if [[ -n $ex_prof ]] && command -v perl >/dev/null 2>&1; then
+            ex_names=$(perl -e "$MOBILE_CHAIN_PL" -- detect-existing "$ex_prof" 2>/dev/null || true)
+        fi
+        say ''
+        say '链式代理（可选进阶）：有自建 VPS 或独享静态住宅节点时，可借机场节点做高速前置中转（dialer-proxy），目标网站看到的始终是独享落地 IP。'
+        if [[ -n $ex_names ]]; then
+            ask "检测到已有链式落地节点（${ex_names}）：回车保留（keep），输入 none 清除，或粘贴新节点链接/文件路径" 'keep'
+            CHAIN_NODES=$REPLY_VAL
+        else
+            ask '链式落地节点（粘贴 vmess/vless/trojan/ss/hy2/socks5 链接或文件路径，多个用逗号隔开；没有就直接回车跳过）' ''
+            CHAIN_NODES=$REPLY_VAL
+        fi
+    fi
+    low_spec=$(lower "$(trim "$CHAIN_NODES")")
+    if [[ -n $low_spec && $low_spec != none && $low_spec != off && $low_spec != no ]]; then
+        command -v perl >/dev/null 2>&1 || die '解析链式代理节点需要系统自带的 perl。'
+        parsed=$(perl -e "$MOBILE_CHAIN_PL" -- parse-chain "$CHAIN_NODES" "$ex_prof") || exit 1
+        while IFS= read -r l || [[ -n $l ]]; do
+            line_no=$(( line_no + 1 ))
+            if (( line_no == 1 )) && [[ $l == NAMES:* ]]; then
+                CHAIN_NAMES_QUOTED=${l#NAMES:}
+            elif (( line_no == 2 )) && [[ $l == PLAIN:* ]]; then
+                CHAIN_NAMES_PLAIN=${l#PLAIN:}
+            else
+                CHAIN_YAML_ITEMS="${CHAIN_YAML_ITEMS}${l}"$'\n'
+            fi
+        done <<< "$parsed"
+        if [[ -n $CHAIN_NAMES_QUOTED ]]; then
+            if [[ $CLAUDE_GROUP == on ]]; then ENABLE_CLAUDE_GROUP=1
+            elif [[ $CLAUDE_GROUP == off ]]; then ENABLE_CLAUDE_GROUP=0
+            elif (( YES )); then ENABLE_CLAUDE_GROUP=1
+            else
+                ask_choice '是否为链式落地节点单独建立「Claude」锁死组（Claude 全链路仅允许走该落地 IP，Google 与其他 AI 走 AI 组）？on / off' on on off
+                [[ $REPLY_VAL == on ]] && ENABLE_CLAUDE_GROUP=1
+            fi
+        fi
+    fi
+}
 
 # 原地刷新已有「组合配置」中的内联订阅节点（不需要 sudo，也不用重答问题）
 update_nodes() {
@@ -494,6 +596,21 @@ check_overrides_and_sub_freshness() {
 check_active_groups() {
     (( SAFE_ACTIVE )) && return 0
     local now
+    now=$(group_now Claude)
+    if [[ -n $now ]]; then
+        if [[ $now == REJECT ]]; then mark 失败 'Claude 专属组选的节点' 'Claude 组还停在「拒绝」：到 Clash Verge 代理页给 Claude 组选一个链式落地节点'
+        else mark 信息 'Claude 专属组选的节点' "$now"; fi
+    fi
+    now=$(group_now "$GROUP_CHAIN_FRONT")
+    if [[ -n $now ]]; then
+        if [[ $now == REJECT ]]; then mark 失败 '「链式前置」选的中转节点' '「链式前置」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点'
+        else mark 信息 '「链式前置」选的中转节点' "$now"; fi
+    fi
+    now=$(group_now "$GROUP_CLAUDE_FRONT")
+    if [[ -n $now ]]; then
+        if [[ $now == REJECT ]]; then mark 失败 '「Claude 前置入口」选的中转节点' '「Claude 前置入口」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点'
+        else mark 信息 '「Claude 前置入口」选的中转节点' "$now"; fi
+    fi
     now=$(group_now AI)
     if [[ -z $now ]]; then mark 跳过 'AI 组选的节点' '读不到：Clash 没在运行，或者当前配置不是「组合配置」'
     elif [[ $now == REJECT ]]; then mark 失败 'AI 组选的节点' 'AI 组还停在「拒绝」：到 Clash Verge 的代理页给 AI 组选一个节点'
@@ -744,7 +861,8 @@ select_subscriptions_and_ai() {
 
 build_and_validate_profiles() {
     local i p k prov='' payload block use private_dns ad_proxies bind='' ai_filter ai_exclude
-    local split_proxies='' split_group='' game_group='' game_rules='' direct_target='DIRECT'
+    local split_proxy_items='' top_proxies='' chain_groups='' ai_proxies='[REJECT]' claude_target='AI'
+    local split_group='' game_group='' game_rules='' direct_target='DIRECT'
     local proxy_dns="['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
     local direct_dns="['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
     local -a quoted=()
@@ -761,7 +879,7 @@ build_and_validate_profiles() {
     use="[$(join_by ', ' "${quoted[@]}")]"
     if [[ $ADBLOCK == on ]]; then ad_proxies='[REJECT, PASS]'; else ad_proxies='[PASS, REJECT]'; fi
     if [[ $DUAL_EXIT == split ]]; then
-        printf -v split_proxies "# 双出口 split：显式双网卡直连出口，供「直连」fallback 组使用。\nproxies:\n  - name: 直连-默认\n    type: direct\n    interface-name: %s\n  - name: 直连-备用\n    type: direct\n    interface-name: %s\n\n" \
+        printf -v split_proxy_items "  - name: 直连-默认\n    type: direct\n    interface-name: %s\n  - name: 直连-备用\n    type: direct\n    interface-name: %s\n" \
             "$(yq "$DEFAULT_IF")" "$(yq "$CLASH_IF")"
         printf -v split_group "  # 直连层：优先走默认出口，拔线或断外网后 15 秒内自动切到备用网卡，恢复后自动切回。\n  - name: 直连\n    type: fallback\n    lazy: false\n    proxies: [直连-默认, 直连-备用]\n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'\n    expected-status: 200\n    interval: 15\n"
         direct_target='直连'
@@ -773,20 +891,40 @@ build_and_validate_profiles() {
     else
         private_dns="'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
     fi
+    if [[ -n $split_proxy_items || -n $CHAIN_YAML_ITEMS ]]; then
+        top_proxies="proxies:"$'\n'"${split_proxy_items}${CHAIN_YAML_ITEMS}"$'\n'
+    fi
+    if [[ -n $CHAIN_NAMES_QUOTED ]]; then
+        local front_grp claude_grp
+        printf -v front_grp "  # 链式前置入口：选一个高速机场节点给独享落地节点做中转（目标网站看到的仍是独享落地 IP；首项 REJECT 防漏）。\n  - name: 链式前置\n    type: select\n    proxies: [REJECT]\n    use: %s\n" "$use"
+        if (( ENABLE_CLAUDE_GROUP )); then
+            printf -v claude_grp "  # Claude 独占锁死组：仅允许走指定的链式独享落地节点或 REJECT，绝不回退到共享机场节点。\n  - name: Claude\n    type: select\n    proxies: [%s, REJECT]\n" "$CHAIN_NAMES_QUOTED"
+            chain_groups="${claude_grp}${front_grp}"
+            ai_proxies="[REJECT, Claude, ${CHAIN_NAMES_QUOTED}]"
+            claude_target='Claude'
+        else
+            chain_groups=$front_grp
+            ai_proxies="[REJECT, ${CHAIN_NAMES_QUOTED}]"
+            claude_target='AI'
+        fi
+    fi
     if (( GAME_ACCEL )); then
         printf -v game_group "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。\n  - name: 游戏防串流\n    type: select\n    proxies: [REJECT, %s]\n" "$direct_target"
         printf -v game_rules "  # 游戏防串流：加速器漏钩或忘开时拦下游戏连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。\n  - DST-PORT,25565,游戏防串流\n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流\n"
     fi
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
-    replace_tok "$PROFILE_TEXT" '{{SPLIT_PROXIES}}' "$split_proxies"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{TOP_PROXIES}}' "$top_proxies"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PROVIDERS}}' "$prov"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{CHAIN_GROUPS}}' "$chain_groups"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{AI_PROXIES}}' "$ai_proxies"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{USE}}' "$use"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{AI_FILTER}}' "$ai_filter"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{AI_EXCLUDE}}' "$ai_exclude"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{AD_PROXIES}}' "$ad_proxies"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{GAME_GROUP}}' "$game_group"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{SPLIT_GROUP}}' "$split_group"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{CLAUDE_TARGET}}' "$claude_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_TARGET}}' "$direct_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{GAME_RULES}}' "$game_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PROXY_DNS}}' "$proxy_dns"; PROFILE_TEXT=$REPLY_STR
@@ -837,6 +975,7 @@ build_and_validate_profiles() {
         mv -f "$check" "$preview"
         mv -f "$safe_check" "$safe_preview"
         say "演练结束，生成的配置在 ${preview} 和 ${safe_preview}，什么都没改。" "$GREEN"
+        [[ -n $EXPORT_MOBILE ]] && export_mobile "$EXPORT_MOBILE" "$preview"
         exit 0
     fi
     rm -f "$check" "$safe_check"
@@ -959,6 +1098,8 @@ write_verge_and_profiles() {
     if (( cur >= 0 )); then LINES[cur]="current: $uid"; else LINES=("current: $uid" "${LINES[@]}"); fi
     save_lines "$VERGE_DIR/profiles.yaml" || die '写 profiles.yaml 失败。'
 
+    [[ -n $EXPORT_MOBILE ]] && export_mobile "$EXPORT_MOBILE" "$VERGE_DIR/profiles/$file"
+
     # 脚本替用户退出过 Clash Verge 的话，现在重新打开并等待内核加载组合配置
     if (( REOPEN )); then
         reopen_clash
@@ -975,7 +1116,15 @@ preflight_and_dispatch() {
     fi
     [[ -f $VERGE_DIR/profiles.yaml ]] || die "找不到 Clash Verge 的配置目录 ${VERGE_DIR}。请先安装 Clash Verge Rev 并至少打开一次。"
     if (( VERIFY )); then verify; exit $?; fi
-    if (( UPDATE_NODES )); then update_nodes; exit $?; fi
+    if (( UPDATE_NODES )); then
+        update_nodes
+        [[ -n $EXPORT_MOBILE ]] && export_mobile "$EXPORT_MOBILE"
+        exit 0
+    fi
+    if [[ -n $EXPORT_MOBILE ]] && (( ! FULL_SETUP_SET )); then
+        export_mobile "$EXPORT_MOBILE"
+        exit 0
+    fi
     say '=== Clash Verge 分流配置：安全连接 AI、合理分流、安全连接代理 ===' "$CYAN"
     (( DRY_RUN )) && say '（演练模式：只生成并检查配置，不改任何东西）' "$YELLOW"
 }
@@ -1016,6 +1165,9 @@ print_finish_steps() {
     elif clash_running; then say '  1. Clash Verge 在运行：到「订阅」页确认「组合配置」是当前配置（没有的话点一下它）。'
     else say '  1. 打开 Clash Verge（会自动启用「组合配置」）。'; fi
     say '  2. 马上到「代理」页，在 AI 组里选一个节点（AI 组默认是「拒绝」，不选的话 AI 与 Google 全系都连不上）。'
+    if [[ -n $CHAIN_NAMES_QUOTED ]]; then
+        say "     已配置链式代理：记得同时在「链式前置」组选一个高速机场中转节点$( (( ENABLE_CLAUDE_GROUP )) && printf '，并在「Claude」组确认选好独享落地节点' )。" "$CYAN"
+    fi
     say '     「其他」组选日常代理节点即可（Google / Gemini 与 Cloudflare 验证码已归入 AI 组，「其他」组选低倍率或香港节点也不影响 AI）。'
     if (( tun_on )); then say '  3. 确认首页的「虚拟网卡模式」（TUN）开着（现在是开的）。'
     else say '  3. 回首页打开「虚拟网卡模式」（TUN；第一次会要求安装服务）。'; fi
