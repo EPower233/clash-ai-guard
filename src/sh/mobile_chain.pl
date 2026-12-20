@@ -882,10 +882,10 @@ if ($cmd eq 'export-mobile') {
 
     my @clean_rules;
     my %rs_target;
-    my $in_intranet = 0;
+    my $skip_block = '';
     for my $l (@{$sections{rules} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
-        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*-\s*PROCESS-NAME,/;
         next if $l =~ /,(?:Minecraft兜底|游戏防串流)(?:\s|,|$)/;
         next if $l =~ /^\s*-\s*IP-ASN,/;
@@ -900,10 +900,10 @@ if ($cmd eq 'export-mobile') {
     }
 
     my @clean_dns;
-    $in_intranet = 0;
+    $skip_block = '';
     for my $l (@{$sections{dns} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
-        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*listen:\s*/;
         my $dl = $l;
         if ($legacy_dns && $dl =~ /^\s*# DNS 规则表第 4 条：.*经 DNS 层节点/) {
@@ -922,10 +922,10 @@ if ($cmd eq 'export-mobile') {
     }
 
     my @clean_sniffer;
-    $in_intranet = 0;
+    $skip_block = '';
     for my $l (@{$sections{sniffer} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
-        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         push @clean_sniffer, $l;
     }
     my $sniffer_block = @clean_sniffer ? ("sniffer:\n" . join("\n", @clean_sniffer)) : "sniffer:\n  enable: true";

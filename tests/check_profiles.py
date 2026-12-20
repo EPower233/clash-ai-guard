@@ -16,7 +16,10 @@ def read_yaml(path):
     return yaml.safe_load(path.read_text(encoding="utf-8-sig"))
 
 
-def check_dns(profile, path, chain, safe_direct, *, intranet_domains=(), lan_dns="", is_export=False):
+def check_dns(
+    profile, path, chain, safe_direct, *,
+    intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(), is_export=False,
+):
     dns = profile["dns"]
     policy = dns["nameserver-policy"]
     names = {group["name"] for group in profile["proxy-groups"]}
@@ -48,6 +51,50 @@ def check_dns(profile, path, chain, safe_direct, *, intranet_domains=(), lan_dns
     if is_export and lan_dns:
         assert lan_dns not in str(dns), (path, lan_dns)
 
+    expected_mesh_cidrs = list(mesh_cidrs)
+    expected_mesh_direct_doms = list(mesh_domains)
+    expected_mesh_sys_doms = []
+    if "easytier" in mesh_vpn:
+        expected_mesh_cidrs.append("10.126.126.0/24")
+        expected_mesh_direct_doms.extend(["easytier.cn", "easytier.top"])
+    if "tailscale" in mesh_vpn:
+        expected_mesh_cidrs.append("100.64.0.0/10")
+        expected_mesh_sys_doms.append("ts.net")
+    for cidr in expected_mesh_cidrs:
+        rule = f"IP-CIDR,{cidr},DIRECT,no-resolve"
+        if is_export:
+            assert rule not in profile["rules"], (path, rule)
+        else:
+            assert rule in profile["rules"], (path, rule)
+            if not safe_direct:
+                assert profile["rules"].index(rule) < profile["rules"].index("RULE-SET,loyal-lancidr,DIRECT,no-resolve"), (path, rule)
+    for dom in expected_mesh_direct_doms:
+        key = f"+.{dom}"
+        rule = f"DOMAIN-SUFFIX,{dom},DIRECT"
+        if is_export:
+            assert rule not in profile["rules"], (path, rule)
+            assert key not in fake_ip_filter, (path, key)
+            assert key not in policy, (path, key)
+            assert key not in skip_domain, (path, key)
+        else:
+            assert rule in profile["rules"], (path, rule)
+            assert key in fake_ip_filter, (path, key)
+            assert policy.get(key) == direct, (path, key, policy.get(key))
+            assert key in skip_domain, (path, key)
+    for dom in expected_mesh_sys_doms:
+        key = f"+.{dom}"
+        rule = f"DOMAIN-SUFFIX,{dom},DIRECT"
+        if is_export:
+            assert rule not in profile["rules"], (path, rule)
+            assert key not in fake_ip_filter, (path, key)
+            assert key not in policy, (path, key)
+            assert key not in skip_domain, (path, key)
+        else:
+            assert rule in profile["rules"], (path, rule)
+            assert key in fake_ip_filter, (path, key)
+            assert policy.get(key) == ["system"], (path, key, policy.get(key))
+            assert key in skip_domain, (path, key)
+
     ai = (
         "geosite:google", "geosite:youtube", "geosite:google-cn", "geosite:googlefcm",
         "geosite:google-gemini", "geosite:google-deepmind", "rule-set:ai-core",
@@ -76,11 +123,15 @@ def check_dns(profile, path, chain, safe_direct, *, intranet_domains=(), lan_dns
         assert policy[key] == via("Claude" if chain else "AI"), (path, key)
 
 
-def check_profile(path, ads, chain, *, safe_direct=False, intranet_domains=(), lan_dns="", is_export=False):
+def check_profile(
+    path, ads, chain, *,
+    safe_direct=False, intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(), is_export=False,
+):
     profile = read_yaml(path)
     check_dns(
         profile, path, chain, safe_direct,
-        intranet_domains=intranet_domains, lan_dns=lan_dns, is_export=is_export,
+        intranet_domains=intranet_domains, lan_dns=lan_dns,
+        mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains, is_export=is_export,
     )
 
     providers = profile["rule-providers"]
@@ -103,10 +154,11 @@ def check_profile(path, ads, chain, *, safe_direct=False, intranet_domains=(), l
     return groups
 
 
-def check_export(directory, ads, chain, *, intranet_domains=(), lan_dns=""):
+def check_export(directory, ads, chain, *, intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=()):
     groups = check_profile(
         directory / "ClashMi-Mobile.yaml", ads, chain,
-        intranet_domains=intranet_domains, lan_dns=lan_dns, is_export=True,
+        intranet_domains=intranet_domains, lan_dns=lan_dns,
+        mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains, is_export=True,
     )
     allowed = {name.removeprefix(PREFIX) for name in groups["AI"] if name.startswith(PREFIX)}
     assert allowed == {ALLOWED}, allowed
@@ -136,14 +188,33 @@ def main():
     parser.add_argument("--export", type=Path)
     parser.add_argument("--intranet-domains", default="")
     parser.add_argument("--lan-dns", default="")
+    parser.add_argument("--mesh-vpn", default="")
+    parser.add_argument("--mesh-cidrs", default="")
+    parser.add_argument("--mesh-domains", default="")
     args = parser.parse_args()
     intranet = tuple(d.strip().lower().lstrip("+*.") for d in re.split(r"[,;\s]+", args.intranet_domains) if d.strip())
+    mesh_vpn_raw = [m.strip().lower() for m in re.split(r"[,;\s]+", args.mesh_vpn) if m.strip()]
+    mesh_vpn = ("easytier", "tailscale", "zerotier") if "all" in mesh_vpn_raw else tuple(mesh_vpn_raw)
+    mesh_cidrs = tuple(c.strip() for c in re.split(r"[,;\s]+", args.mesh_cidrs) if c.strip())
+    mesh_domains = tuple(d.strip().lower().lstrip("+*.") for d in re.split(r"[,;\s]+", args.mesh_domains) if d.strip())
     index = read_yaml(args.sandbox / "profiles.yaml")
     profiles = {i["name"]: args.sandbox / "profiles" / i["file"] for i in index["items"]}
-    check_profile(profiles["组合配置"], args.ads, args.chain, intranet_domains=intranet, lan_dns=args.lan_dns)
-    check_profile(profiles["安全直连"], args.ads, False, safe_direct=True, intranet_domains=intranet, lan_dns=args.lan_dns)
+    check_profile(
+        profiles["组合配置"], args.ads, args.chain,
+        intranet_domains=intranet, lan_dns=args.lan_dns,
+        mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
+    )
+    check_profile(
+        profiles["安全直连"], args.ads, False, safe_direct=True,
+        intranet_domains=intranet, lan_dns=args.lan_dns,
+        mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
+    )
     if args.export:
-        check_export(args.export, args.ads, args.chain, intranet_domains=intranet, lan_dns=args.lan_dns)
+        check_export(
+            args.export, args.ads, args.chain,
+            intranet_domains=intranet, lan_dns=args.lan_dns,
+            mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
+        )
 
 
 if __name__ == "__main__":

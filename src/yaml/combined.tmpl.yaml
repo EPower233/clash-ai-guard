@@ -160,7 +160,7 @@ rules:
   - GEOSITE,category-ai-!cn,AI
   # Google 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
   - GEOIP,google,AI,no-resolve
-  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+{{MESH_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
   - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,uu.exe,{{DIRECT_TARGET}}
@@ -205,7 +205,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}
+{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
   # 固定例外：代理节点自身的地址，直连国内加密 DNS（阿里 + 腾讯）。
@@ -232,7 +232,7 @@ dns:
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     # 2. 局域网、私有域名仅查询指定内网或系统 DNS，不并发提交给公共 DoH
-{{INTRANET_DNS_POLICY}}    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
+{{INTRANET_DNS_POLICY}}{{MESH_DNS_POLICY}}    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
     'geosite:private': [{{PRIVATE_DNS}}]
     # 3. 国内域名 → 国内加密 DNS 直连
     '+.leigod.com': {{DIRECT_DNS}}
@@ -248,4 +248,4 @@ dns:
     '+.stellarfrp.top': {{DIRECT_DNS}}
     'rule-set:loyal-direct': {{DIRECT_DNS}}
 
-{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}
+{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}{{MESH_SNIFFER_SKIP}}

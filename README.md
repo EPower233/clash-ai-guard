@@ -87,6 +87,7 @@ flowchart LR
 其他参数：
 - `-ExportMobile <目录>` / `--export-mobile <目录>`：从「组合配置」一键导出手机端 `ClashMi-Mobile.yaml` 与 `Shadowrocket-AI.conf`（有链式落地节点时同步导出 `Shadowrocket-ChainNodes.txt`）；可单独运行（无需管理员 / `sudo`，也不用退出 Clash Verge），也可与 `-UpdateNodes` 或完整安装搭配使用。
 - `-IntranetDomains <域名列表>` / `--intranet-domains <域名列表>`：为企业 / 校园网内外网分离域名（多个用逗号隔开，如 `example.edu.cn,corp.internal`）自动联动写入直连规则（`DIRECT`，走系统路由表不硬绑单网卡）、`fake-ip-filter`、`sniffer.skip-domain` 与内网 `nameserver-policy`（可单网卡配合 `-LanDns` / `--lan-dns` 指定内网 DNS，否则用 `system`），同时作用于「组合配置」与「安全直连」，导出手机端配置时自动剥离。
+- `-MeshVpn <列表>` / `--mesh-vpn <列表>`：异地组网兼容开关，支持 `easytier`、`tailscale`、`zerotier`（多个用逗号隔开，或 `all`）；可搭配 `-MeshCidrs` / `--mesh-cidrs`（自定义虚拟网段，如 `10.0.0.0/24`，走系统路由表 `DIRECT,no-resolve` 避免在双出口 `split` 下命中物理网卡直连组）与 `-MeshDomains` / `--mesh-domains`（自建中继 / STUN 域名，联动直连、国内 DoH、`fake-ip-filter` 与 `sniffer.skip-domain`）。同时作用于「组合配置」与「安全直连」，导出手机端时自动剥离。
 - `-GameAccel` / `--game-accel` 用于排查网游加速器兼容问题。它启用「游戏防串流」组并关闭 TUN 的 `strict-route`，会减弱路由隔离，尤其要复查多网卡 DNS。日常使用建议保留严格路由。
 - `-UpdateNodes` / `--update-nodes`：在 Clash Verge 更新机场订阅后，原地刷新「组合配置」里的内联节点（不需要管理员 / `sudo`，也不用重答问题）。
 - `-Yes` / `--yes`：执行前不再确认。
@@ -291,7 +292,7 @@ bash setup-clash-ai.sh --export-mobile ~/mobile-export
 | 切换「其他」、AI 或 Claude 节点后仍看到旧解析结果 | 检查 DNS 缓存和已有连接，必要时重新激活配置 |
 | 广告拦截影响网页 | 已生成广告组时，切到 `PASS` 可临时关闭。完整重建时选择 `off` 可省去广告组和列表 |
 | Gemini 无法打开或地区不符 | 核对规则模式、TUN、AI 选择、策略链和浏览器定位权限。离线验证无法确定服务方认定的地区 |
-| 开 TUN 后网游或容器网络异常 | 先定位哪些连接受严格路由影响，按需配置 `route-exclude-address`。游戏兼容设置的影响见手动配置第 7 步 |
+| 开 TUN 后网游、异地组网或容器网络异常 | 异地组网（EasyTier / Tailscale / ZeroTier）可直接传 `-MeshVpn` / `--mesh-vpn`（配合 `-MeshCidrs` / `-MeshDomains`）让虚拟网段走系统路由表 `DIRECT` 并跳过 Fake-IP；其余容器或网游冲突先定位受严格路由影响的网段，按需配置 `route-exclude-address`，游戏兼容设置的影响见手动配置第 7 步 |
 | YouTube 或 Google 更新消耗较多流量 | 这些服务与 Gemini 均可能匹配 AI 组，选节点时注意可用流量 |
 
 ## 维护与构建

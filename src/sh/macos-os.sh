@@ -305,6 +305,13 @@ main() {
     if (( ${#INTRANET_LIST[@]} )); then
         say "  内网分离域名：$(join_by '、' "${INTRANET_LIST[@]}")（DNS：${LAN_DNS:-system}）"
     fi
+    if (( ${#MESH_VPN_LIST[@]} || ${#MESH_CIDR_LIST[@]} || ${#MESH_DOMAIN_LIST[@]} )); then
+        local -a mesh_parts=()
+        (( ${#MESH_VPN_LIST[@]} )) && mesh_parts+=("预设 $(join_by '、' "${MESH_VPN_LIST[@]}")")
+        (( ${#MESH_CIDR_LIST[@]} )) && mesh_parts+=("网段 $(join_by '、' "${MESH_CIDR_LIST[@]}")")
+        (( ${#MESH_DOMAIN_LIST[@]} )) && mesh_parts+=("中继域 $(join_by '、' "${MESH_DOMAIN_LIST[@]}")")
+        say "  异地组网兼容：$(join_by '；' "${mesh_parts[@]}")"
+    fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
     else
         local -a sys_text=()

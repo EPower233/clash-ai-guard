@@ -140,15 +140,19 @@ EOF
     replace_tok "$comb_manual" '{{CLAUDE_TARGET}}' 'AI'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{DIRECT_TARGET}}' 'DIRECT'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{GAME_RULES}}' "$manual_game_rules"; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{MESH_RULES}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_RULES}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_FAKE_IP}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{MESH_FAKE_IP}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{PROXY_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{DIRECT_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_DNS_POLICY}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{MESH_DNS_POLICY}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{PRIVATE_DNS}}' "'system'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_SNIFFER}}' "$sniffer"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_SNIFFER_SKIP}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{MESH_SNIFFER_SKIP}}' ''; comb_manual=$REPLY_STR
     printf '%s\n' "$comb_manual" > "$out_dir/Combined-Profile.template.yaml"
 
     # 2. 生成 Safe-Direct.template.yaml（手动配置模板）
@@ -170,14 +174,18 @@ EOF
     replace_tok "$safe_manual" '{{SHARED_AI_CORE}}' "$ai_core"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_AI_EXCLUDE}}' "$ai_exclude"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_RULE_PROXY}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{MESH_RULES}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_RULES}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_FAKE_IP}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{MESH_FAKE_IP}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_DNS_POLICY}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{MESH_DNS_POLICY}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_PRIVATE_DNS}}' "'system'"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_SNIFFER}}' "$sniffer"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_SNIFFER_SKIP}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{MESH_SNIFFER_SKIP}}' ''; safe_manual=$REPLY_STR
     printf '%s\n' "$safe_manual" > "$out_dir/Safe-Direct.template.yaml"
 
     # 准备脚本内嵌的组合模板与安全直连模板函数

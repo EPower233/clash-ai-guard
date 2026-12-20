@@ -16,6 +16,7 @@
 #   --export-mobile 目录          导出手机端配置（ClashMi-Mobile.yaml 与 Shadowrocket-AI.conf）到指定目录
 #   --dual-exit no|all|split      双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址
 #   --intranet-domains 域名列表   企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 --lan-dns）
+#   --mesh-vpn 列表               异地组网兼容（easytier / tailscale / zerotier，逗号隔开或 all）；可配合 --mesh-cidrs 网段 与 --mesh-domains 自建中继域名
 #   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组。会减弱路由隔离
 #   --restart-clash           由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
 #   --clash-dir 目录          Clash Verge 配置目录不在默认位置时

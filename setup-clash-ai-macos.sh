@@ -16,6 +16,7 @@
 #   --export-mobile 目录          导出手机端配置（ClashMi-Mobile.yaml 与 Shadowrocket-AI.conf）到指定目录
 #   --dual-exit no|all|split      双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址（网卡写 en0 这样的设备名）
 #   --intranet-domains 域名列表   企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 --lan-dns）
+#   --mesh-vpn 列表               异地组网兼容（easytier / tailscale / zerotier，逗号隔开或 all）；可配合 --mesh-cidrs 网段 与 --mesh-domains 自建中继域名
 #   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组。会减弱路由隔离
 #   --restart-clash           由脚本退出 Clash Verge，改完再打开（不加就要你自己从菜单栏退出）
 #   --clash-dir 目录          Clash Verge 配置目录不在默认位置时
@@ -54,7 +55,8 @@ umask 077
 DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
 SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
 DEFAULT_IF='' CLASH_IF='' LAN_DNS='' INTRANET_DOMAINS='' CLASH_DIR='' MIHOMO=''
-INTRANET_LIST=()
+MESH_VPN='' MESH_CIDRS='' MESH_DOMAINS=''
+INTRANET_LIST=() MESH_VPN_LIST=() MESH_CIDR_LIST=() MESH_DOMAIN_LIST=()
 CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE=''
 SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
 
@@ -72,7 +74,7 @@ while (( $# )); do
         --restart-clash) RESTART_CLASH=1 FULL_SETUP_SET=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
+        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--mesh-vpn|--mesh-cidrs|--mesh-domains|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
             if (( ! has_val )); then
                 (( $# >= 2 )) || { echo "参数 $opt 后面要跟一个值" >&2; exit 2; }
                 val=$2; shift
@@ -87,6 +89,9 @@ while (( $# )); do
                 --clash-if|--wifi) CLASH_IF=$val FULL_SETUP_SET=1 ;;
                 --lan-dns|--gateway) LAN_DNS=$val FULL_SETUP_SET=1 ;;
                 --intranet-domains) INTRANET_DOMAINS=$val FULL_SETUP_SET=1 ;;
+                --mesh-vpn) MESH_VPN=$val FULL_SETUP_SET=1 ;;
+                --mesh-cidrs) MESH_CIDRS=$val FULL_SETUP_SET=1 ;;
+                --mesh-domains) MESH_DOMAINS=$val FULL_SETUP_SET=1 ;;
                 --chain-nodes) CHAIN_NODES=$val CHAIN_NODES_SET=1 FULL_SETUP_SET=1 ;;
                 --claude-group) CLAUDE_GROUP=$val FULL_SETUP_SET=1 ;;
                 --export-mobile) EXPORT_MOBILE=$val ;;
@@ -135,12 +140,20 @@ is_valid_ipv4() {
     [[ $a != 0[0-9]* && $b != 0[0-9]* && $c != 0[0-9]* && $d != 0[0-9]* ]] || return 1
     (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
 }
-resolve_intranet_domains() {
-    INTRANET_LIST=()
-    [[ -n $INTRANET_DOMAINS ]] || return 0
-    local normalized tok dom existing dup
+is_valid_ipv4_cidr() {
+    local cidr=$1 ip prefix
+    [[ $cidr == */* ]] || return 1
+    ip=${cidr%%/*} prefix=${cidr#*/}
+    [[ $prefix =~ ^[0-9]{1,2}$ && $prefix != 0[0-9]* ]] || return 1
+    is_valid_ipv4 "$ip" || return 1
+    (( 10#$prefix >= 8 && 10#$prefix <= 32 ))
+}
+parse_domain_list() {
+    local spec=$1 label=$2 normalized tok dom existing dup
     local re_dom='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'
-    normalized=$(printf '%s\n' "$INTRANET_DOMAINS" | tr ',;\r\t ' '\n\n\n\n\n')
+    PARSED_DOMAINS=()
+    [[ -n $spec ]] || return 0
+    normalized=$(printf '%s\n' "$spec" | tr ',;\r\t ' '\n\n\n\n\n')
     while IFS= read -r tok; do
         tok=$(trim "$tok")
         [[ -n $tok ]] || continue
@@ -148,18 +161,65 @@ resolve_intranet_domains() {
         dom=${dom#+}
         dom=${dom#\*}
         dom=${dom#.}
-        (( ${#dom} <= 253 )) && [[ $dom =~ $re_dom ]] || die "内网域名「${tok}」格式无效：请填写标准多级域名（如 example.edu.cn）。"
+        (( ${#dom} <= 253 )) && [[ $dom =~ $re_dom ]] || die "${label}「${tok}」格式无效：请填写标准多级域名（如 example.edu.cn）。"
         dup=0
-        if (( ${#INTRANET_LIST[@]} )); then
-            for existing in "${INTRANET_LIST[@]}"; do
+        if (( ${#PARSED_DOMAINS[@]} )); then
+            for existing in "${PARSED_DOMAINS[@]}"; do
                 [[ $existing == "$dom" ]] && { dup=1; break; }
             done
         fi
-        (( dup )) || INTRANET_LIST+=("$dom")
+        (( dup )) || PARSED_DOMAINS+=("$dom")
     done <<< "$normalized"
 }
+resolve_mesh_options() {
+    MESH_VPN_LIST=() MESH_CIDR_LIST=() MESH_DOMAIN_LIST=()
+    local normalized tok item existing dup
+    if [[ -n $MESH_VPN ]]; then
+        normalized=$(printf '%s\n' "$MESH_VPN" | tr ',;\r\t ' '\n\n\n\n\n')
+        while IFS= read -r tok; do
+            tok=$(lower "$(trim "$tok")")
+            [[ -n $tok ]] || continue
+            if [[ $tok == all ]]; then
+                for item in easytier tailscale zerotier; do
+                    dup=0
+                    if (( ${#MESH_VPN_LIST[@]} )); then
+                        for existing in "${MESH_VPN_LIST[@]}"; do [[ $existing == "$item" ]] && { dup=1; break; }; done
+                    fi
+                    (( dup )) || MESH_VPN_LIST+=("$item")
+                done
+            elif [[ $tok == easytier || $tok == tailscale || $tok == zerotier ]]; then
+                dup=0
+                if (( ${#MESH_VPN_LIST[@]} )); then
+                    for existing in "${MESH_VPN_LIST[@]}"; do [[ $existing == "$tok" ]] && { dup=1; break; }; done
+                fi
+                (( dup )) || MESH_VPN_LIST+=("$tok")
+            else
+                die "不支持的 --mesh-vpn 项「${tok}」：仅支持 easytier、tailscale、zerotier 或 all。"
+            fi
+        done <<< "$normalized"
+    fi
+    if [[ -n $MESH_CIDRS ]]; then
+        normalized=$(printf '%s\n' "$MESH_CIDRS" | tr ',;\r\t ' '\n\n\n\n\n')
+        while IFS= read -r tok; do
+            tok=$(trim "$tok")
+            [[ -n $tok ]] || continue
+            is_valid_ipv4_cidr "$tok" || die "组网网段「${tok}」格式无效：请填写合法 IPv4 CIDR（掩码 /8 到 /32，如 10.126.126.0/24）。"
+            dup=0
+            if (( ${#MESH_CIDR_LIST[@]} )); then
+                for existing in "${MESH_CIDR_LIST[@]}"; do [[ $existing == "$tok" ]] && { dup=1; break; }; done
+            fi
+            (( dup )) || MESH_CIDR_LIST+=("$tok")
+        done <<< "$normalized"
+    fi
+    if [[ -n $MESH_DOMAINS ]]; then
+        parse_domain_list "$MESH_DOMAINS" '组网中继域名'
+        MESH_DOMAIN_LIST=("${PARSED_DOMAINS[@]}")
+    fi
+}
 if [[ -n $LAN_DNS ]]; then is_valid_ipv4 "$LAN_DNS" || die "局域网 DNS「${LAN_DNS}」不是合法的 IPv4 地址。"; fi
-resolve_intranet_domains
+parse_domain_list "$INTRANET_DOMAINS" '内网域名'
+INTRANET_LIST=("${PARSED_DOMAINS[@]}")
+resolve_mesh_options
 
 # 结果放在 REPLY_VAL；读不到输入（EOF）时返回 1 并用默认值
 ask() {
@@ -1947,10 +2007,10 @@ if ($cmd eq 'export-mobile') {
 
     my @clean_rules;
     my %rs_target;
-    my $in_intranet = 0;
+    my $skip_block = '';
     for my $l (@{$sections{rules} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
-        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*-\s*PROCESS-NAME,/;
         next if $l =~ /,(?:Minecraft兜底|游戏防串流)(?:\s|,|$)/;
         next if $l =~ /^\s*-\s*IP-ASN,/;
@@ -1965,10 +2025,10 @@ if ($cmd eq 'export-mobile') {
     }
 
     my @clean_dns;
-    $in_intranet = 0;
+    $skip_block = '';
     for my $l (@{$sections{dns} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
-        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*listen:\s*/;
         my $dl = $l;
         if ($legacy_dns && $dl =~ /^\s*# DNS 规则表第 4 条：.*经 DNS 层节点/) {
@@ -1987,10 +2047,10 @@ if ($cmd eq 'export-mobile') {
     }
 
     my @clean_sniffer;
-    $in_intranet = 0;
+    $skip_block = '';
     for my $l (@{$sections{sniffer} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
-        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         push @clean_sniffer, $l;
     }
     my $sniffer_block = @clean_sniffer ? ("sniffer:\n" . join("\n", @clean_sniffer)) : "sniffer:\n  enable: true";
@@ -2389,7 +2449,7 @@ rules:
   - GEOSITE,category-ai-!cn,AI
   # Google 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
   - GEOIP,google,AI,no-resolve
-  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+{{MESH_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
   - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,uu.exe,{{DIRECT_TARGET}}
@@ -2434,7 +2494,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}
+{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
   # 固定例外：代理节点自身的地址，直连国内加密 DNS（阿里 + 腾讯）。
@@ -2461,7 +2521,7 @@ dns:
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     # 2. 局域网、私有域名仅查询指定内网或系统 DNS，不并发提交给公共 DoH
-{{INTRANET_DNS_POLICY}}    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
+{{INTRANET_DNS_POLICY}}{{MESH_DNS_POLICY}}    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
     'geosite:private': [{{PRIVATE_DNS}}]
     # 3. 国内域名 → 国内加密 DNS 直连
     '+.leigod.com': {{DIRECT_DNS}}
@@ -2477,7 +2537,7 @@ dns:
     '+.stellarfrp.top': {{DIRECT_DNS}}
     'rule-set:loyal-direct': {{DIRECT_DNS}}
 
-{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}
+{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}{{MESH_SNIFFER_SKIP}}
 YAML
 TEMPLATE=${TEMPLATE%$'\n'}
 
@@ -2548,7 +2608,7 @@ rules:
   - IP-CIDR,160.79.104.0/21,REJECT,no-resolve
   - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve
   - IP-ASN,399358,REJECT,no-resolve
-{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
+{{MESH_RULES}}{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
   - RULE-SET,loyal-private,{{SAFE_TARGET}}
   - GEOSITE,private,{{SAFE_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2560,7 +2620,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}
+{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   default-nameserver: [223.5.5.5, 119.29.29.29]
   direct-nameserver: {{SAFE_DNS}}
   direct-nameserver-follow-policy: true
@@ -2579,10 +2639,10 @@ dns:
     'geosite:anthropic': 'rcode://refused'
     'rule-set:ai-list': 'rcode://refused'
     'geosite:category-ai-!cn': 'rcode://refused'
-{{INTRANET_DNS_POLICY}}    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
+{{INTRANET_DNS_POLICY}}{{MESH_DNS_POLICY}}    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
     'geosite:private': [{{SAFE_PRIVATE_DNS}}]
 
-{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}
+{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}{{MESH_SNIFFER_SKIP}}
 YAML
 SAFE_TEMPLATE=${SAFE_TEMPLATE%$'\n'}
 
@@ -2755,6 +2815,93 @@ build_and_validate_profiles() {
         intranet_dns_policy+=$'    # setup-clash-ai: intranet-end\n'
         intranet_sniffer_skip+=$'\n    # setup-clash-ai: intranet-end'
     fi
+    build_mesh_blocks() {
+        local d_target=$1 d_dns=$2
+        MESH_RULES_OUT='' MESH_FAKE_IP_OUT='' MESH_DNS_POLICY_OUT='' MESH_SNIFFER_SKIP_OUT=''
+        (( ${#MESH_VPN_LIST[@]} || ${#MESH_CIDR_LIST[@]} || ${#MESH_DOMAIN_LIST[@]} )) || return 0
+        local -a m_cidrs=() m_procs=() m_doms=() m_sys_doms=()
+        local m c d ex dup
+        _add_uniq() {
+            local val=$1; shift
+            local x
+            for x in "$@"; do [[ $x == "$val" ]] && return 1; done
+            return 0
+        }
+        if (( ${#MESH_VPN_LIST[@]} )); then
+            for m in "${MESH_VPN_LIST[@]}"; do
+                case $m in
+                    easytier)
+                        _add_uniq '10.126.126.0/24' "${m_cidrs[@]}" && m_cidrs+=('10.126.126.0/24')
+                        for d in easytier-core.exe easytier-cli.exe easytier-core easytier-cli; do
+                            _add_uniq "$d" "${m_procs[@]}" && m_procs+=("$d")
+                        done
+                        for d in easytier.cn easytier.top; do
+                            _add_uniq "$d" "${m_doms[@]}" && m_doms+=("$d")
+                        done ;;
+                    tailscale)
+                        _add_uniq '100.64.0.0/10' "${m_cidrs[@]}" && m_cidrs+=('100.64.0.0/10')
+                        _add_uniq 'ts.net' "${m_sys_doms[@]}" && m_sys_doms+=('ts.net') ;;
+                    zerotier)
+                        for d in zerotier-one_x64.exe zerotier-one; do
+                            _add_uniq "$d" "${m_procs[@]}" && m_procs+=("$d")
+                        done ;;
+                esac
+            done
+        fi
+        if (( ${#MESH_CIDR_LIST[@]} )); then
+            for c in "${MESH_CIDR_LIST[@]}"; do
+                _add_uniq "$c" "${m_cidrs[@]}" && m_cidrs+=("$c")
+            done
+        fi
+        if (( ${#MESH_DOMAIN_LIST[@]} )); then
+            for d in "${MESH_DOMAIN_LIST[@]}"; do
+                _add_uniq "$d" "${m_doms[@]}" && m_doms+=("$d")
+            done
+        fi
+
+        if (( ${#m_cidrs[@]} || ${#m_procs[@]} || ${#m_doms[@]} || ${#m_sys_doms[@]} )); then
+            MESH_RULES_OUT=$'  # setup-clash-ai: mesh-begin\n  # 异地组网（Mesh VPN）：虚拟网段走系统路由表 DIRECT（避免命中绑定物理网卡的直连组），控制进程与公共打洞/中继域名直连\n'
+            if (( ${#m_cidrs[@]} )); then
+                for c in "${m_cidrs[@]}"; do MESH_RULES_OUT+="  - IP-CIDR,${c},DIRECT,no-resolve"$'\n'; done
+            fi
+            if (( ${#m_procs[@]} )); then
+                for d in "${m_procs[@]}"; do MESH_RULES_OUT+="  - PROCESS-NAME,${d},${d_target}"$'\n'; done
+            fi
+            if (( ${#m_doms[@]} )); then
+                for d in "${m_doms[@]}"; do MESH_RULES_OUT+="  - DOMAIN-SUFFIX,${d},${d_target}"$'\n'; done
+            fi
+            if (( ${#m_sys_doms[@]} )); then
+                for d in "${m_sys_doms[@]}"; do MESH_RULES_OUT+="  - DOMAIN-SUFFIX,${d},DIRECT"$'\n'; done
+            fi
+            MESH_RULES_OUT+=$'  # setup-clash-ai: mesh-end\n'
+        fi
+
+        if (( ${#m_doms[@]} || ${#m_sys_doms[@]} )); then
+            MESH_FAKE_IP_OUT=$'\n    # setup-clash-ai: mesh-begin'
+            MESH_DNS_POLICY_OUT=$'    # setup-clash-ai: mesh-begin\n'
+            MESH_SNIFFER_SKIP_OUT=$'\n    # setup-clash-ai: mesh-begin'
+            if (( ${#m_doms[@]} )); then
+                for d in "${m_doms[@]}"; do
+                    MESH_FAKE_IP_OUT+=$'\n'"    - '+.${d}'"
+                    MESH_DNS_POLICY_OUT+="    '+.${d}': ${d_dns}"$'\n'
+                    MESH_SNIFFER_SKIP_OUT+=$'\n'"    - '+.${d}'"
+                done
+            fi
+            if (( ${#m_sys_doms[@]} )); then
+                for d in "${m_sys_doms[@]}"; do
+                    MESH_FAKE_IP_OUT+=$'\n'"    - '+.${d}'"
+                    MESH_DNS_POLICY_OUT+="    '+.${d}': ['system']"$'\n'
+                    MESH_SNIFFER_SKIP_OUT+=$'\n'"    - '+.${d}'"
+                done
+            fi
+            MESH_FAKE_IP_OUT+=$'\n    # setup-clash-ai: mesh-end'
+            MESH_DNS_POLICY_OUT+=$'    # setup-clash-ai: mesh-end\n'
+            MESH_SNIFFER_SKIP_OUT+=$'\n    # setup-clash-ai: mesh-end'
+        fi
+    }
+    build_mesh_blocks "$direct_target" "$direct_dns"
+    local comb_mesh_rules=$MESH_RULES_OUT comb_mesh_fake_ip=$MESH_FAKE_IP_OUT comb_mesh_dns_policy=$MESH_DNS_POLICY_OUT comb_mesh_sniffer=$MESH_SNIFFER_SKIP_OUT
+
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{TOP_PROXIES}}' "$top_proxies"; PROFILE_TEXT=$REPLY_STR
@@ -2769,14 +2916,18 @@ build_and_validate_profiles() {
     replace_tok "$PROFILE_TEXT" '{{SPLIT_GROUP}}' "$split_group"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{CLAUDE_TARGET}}' "$claude_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_TARGET}}' "$direct_target"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{MESH_RULES}}' "$comb_mesh_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{GAME_RULES}}' "$game_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{MESH_FAKE_IP}}' "$comb_mesh_fake_ip"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PROXY_DNS}}' "$proxy_dns"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_DNS}}' "$direct_dns"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{INTRANET_DNS_POLICY}}' "$intranet_dns_policy"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{MESH_DNS_POLICY}}' "$comb_mesh_dns_policy"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PRIVATE_DNS}}' "$private_dns"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{INTRANET_SNIFFER_SKIP}}' "$intranet_sniffer_skip"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{MESH_SNIFFER_SKIP}}' "$comb_mesh_sniffer"; PROFILE_TEXT=$REPLY_STR
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     local safe_proxies='' safe_group='' safe_target='DIRECT' safe_rule_proxy=''
@@ -2793,18 +2944,23 @@ build_and_validate_profiles() {
     elif [[ -n $LAN_DNS ]]; then
         safe_private_dns="$(yq "$LAN_DNS")"
     fi
+    build_mesh_blocks "$safe_target" "$safe_dns"
     expand_shared "$SAFE_TEMPLATE"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PROXIES}}' "$safe_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_GROUP}}' "$safe_group"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{AD_PROXIES}}' "$ad_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_TARGET}}' "$safe_target"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_RULE_PROXY}}' "$safe_rule_proxy"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{MESH_RULES}}' "$MESH_RULES_OUT"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{MESH_FAKE_IP}}' "$MESH_FAKE_IP_OUT"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_DNS}}' "$safe_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_DNS_POLICY}}' "$intranet_dns_policy"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{MESH_DNS_POLICY}}' "$MESH_DNS_POLICY_OUT"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PRIVATE_DNS}}' "$safe_private_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_SNIFFER_SKIP}}' "$intranet_sniffer_skip"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{MESH_SNIFFER_SKIP}}' "$MESH_SNIFFER_SKIP_OUT"; SAFE_PROFILE_TEXT=$REPLY_STR
 
     if [[ $ADBLOCK != on ]]; then
         PROFILE_TEXT=$(without_adblock <<< "$PROFILE_TEXT") || die '移除广告规则失败。'
@@ -3360,6 +3516,13 @@ main() {
     fi
     if (( ${#INTRANET_LIST[@]} )); then
         say "  内网分离域名：$(join_by '、' "${INTRANET_LIST[@]}")（DNS：${LAN_DNS:-system}）"
+    fi
+    if (( ${#MESH_VPN_LIST[@]} || ${#MESH_CIDR_LIST[@]} || ${#MESH_DOMAIN_LIST[@]} )); then
+        local -a mesh_parts=()
+        (( ${#MESH_VPN_LIST[@]} )) && mesh_parts+=("预设 $(join_by '、' "${MESH_VPN_LIST[@]}")")
+        (( ${#MESH_CIDR_LIST[@]} )) && mesh_parts+=("网段 $(join_by '、' "${MESH_CIDR_LIST[@]}")")
+        (( ${#MESH_DOMAIN_LIST[@]} )) && mesh_parts+=("中继域 $(join_by '、' "${MESH_DOMAIN_LIST[@]}")")
+        say "  异地组网兼容：$(join_by '；' "${mesh_parts[@]}")"
     fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
     else
