@@ -192,3 +192,7 @@ jobs:
           "${install[@]}" --adblock off --mesh-vpn 'easytier,tailscale' --mesh-cidrs '10.0.0.0/24' --mesh-domains 'relay.example.net' --export-mobile "$SANDBOX/mesh-export"
           "${check[@]}" --mesh-vpn 'easytier,tailscale' --mesh-cidrs '10.0.0.0/24' --mesh-domains 'relay.example.net' --export "$SANDBOX/mesh-export"
           "$MIHOMO" -t -d "$SANDBOX" -f "$SANDBOX/mesh-export/ClashMi-Mobile.yaml"
+
+          # Safe-Direct claude-only scope: blocks Claude/Anthropic/Persona while allowing direct Google/academic access.
+          "${install[@]}" --adblock off --safe-direct-scope claude-only
+          "${check[@]}" --safe-direct-scope claude-only

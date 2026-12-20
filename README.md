@@ -70,7 +70,7 @@ flowchart LR
 - **国内 IP 判断**　`loyal-cncidr` 使用 `no-resolve`，只判断已有的 IP，不为尚未匹配的域名主动查询。国内域名列表未覆盖、只能靠解析结果识别的站点可能走「其他」。这类站点可以在通用规则前按域名补充直连规则。
 - **内核查询**　只有内核需要向上游查询时，才会按配置发起 DoH 请求。普通境外域名及 `ai-exclude` 经 `#其他`，无需单独选择 DNS 节点。Google 和 AI 匹配项经 `#AI`，Claude 与 `ai-auth` 经 `#Claude`（未建独立组时经 `#AI`）。直连域名和代理服务器名称分别保留 `direct-nameserver` 与 `proxy-server-nameserver` 设置。
 - **内网例外**　命中 `loyal-private` 或 `geosite:private` 的名称只使用指定内网 DNS 或 `system`。系统解析器仍可能配置了公网 DNS，请检查系统上游。自定义内网后缀需单独配置。
-- **安全直连**　需要暂停代理时，保持规则模式与 TUN，在订阅页切换到「安全直连」。通用版的 `GLOBAL` 仅保留 `REJECT`，规则模式下拒绝匹配的 Google、AI 和部分 KYC 请求，并对命中拒绝策略的 DNS 查询返回 `REFUSED`。其余流量通常直连，包括部分验证码与登录服务。首页「直连」模式会跳过规则。同名定制配置可能有不同的拒绝范围，需核对实际加载的规则。
+- **安全直连**　需要暂停代理时，保持规则模式与 TUN，在订阅页切换到「安全直连」。默认 `all` 模式下 `GLOBAL` 仅保留 `REJECT`，规则模式拒绝匹配的 Google、全系 AI 和部分 KYC 请求，并对命中拒绝策略的 DNS 查询返回 `REFUSED`；若所在高校/科研网络支持直连 Google Scholar / GitHub 且只想锁死 Claude，可用 `-SafeDirectScope claude-only` / `--safe-direct-scope claude-only` 仅拦截 Claude / Anthropic / Persona，其余流量直连。首页「直连」模式会跳过规则。
 
 ## 脚本选项
 
@@ -88,6 +88,7 @@ flowchart LR
 - `-ExportMobile <目录>` / `--export-mobile <目录>`：从「组合配置」一键导出手机端 `ClashMi-Mobile.yaml` 与 `Shadowrocket-AI.conf`（有链式落地节点时同步导出 `Shadowrocket-ChainNodes.txt`）；可单独运行（无需管理员 / `sudo`，也不用退出 Clash Verge），也可与 `-UpdateNodes` 或完整安装搭配使用。
 - `-IntranetDomains <域名列表>` / `--intranet-domains <域名列表>`：为企业 / 校园网内外网分离域名（多个用逗号隔开，如 `example.edu.cn,corp.internal`）自动联动写入直连规则（`DIRECT`，走系统路由表不硬绑单网卡）、`fake-ip-filter`、`sniffer.skip-domain` 与内网 `nameserver-policy`（可单网卡配合 `-LanDns` / `--lan-dns` 指定内网 DNS，否则用 `system`），同时作用于「组合配置」与「安全直连」，导出手机端配置时自动剥离。
 - `-MeshVpn <列表>` / `--mesh-vpn <列表>`：异地组网兼容开关，支持 `easytier`、`tailscale`、`zerotier`（多个用逗号隔开，或 `all`）；可搭配 `-MeshCidrs` / `--mesh-cidrs`（自定义虚拟网段，如 `10.0.0.0/24`，走系统路由表 `DIRECT,no-resolve` 避免在双出口 `split` 下命中物理网卡直连组）与 `-MeshDomains` / `--mesh-domains`（自建中继 / STUN 域名，联动直连、国内 DoH、`fake-ip-filter` 与 `sniffer.skip-domain`）。同时作用于「组合配置」与「安全直连」，导出手机端时自动剥离。
+- `-SafeDirectScope all|claude-only` / `--safe-direct-scope all|claude-only`：设置「安全直连」的拒绝范围。默认 `all`（拦截 Google 全系 + 全系 AI + Claude / Persona）；选 `claude-only` 时仅在规则与 DNS 层死锁 Claude / Anthropic / Persona（`GLOBAL` 仍为 `REJECT`），适合具备校园/科研网络直连 Google Scholar 或 GitHub 的环境。
 - `-GameAccel` / `--game-accel` 用于排查网游加速器兼容问题。它启用「游戏防串流」组并关闭 TUN 的 `strict-route`，会减弱路由隔离，尤其要复查多网卡 DNS。日常使用建议保留严格路由。
 - `-UpdateNodes` / `--update-nodes`：在 Clash Verge 更新机场订阅后，原地刷新「组合配置」里的内联节点（不需要管理员 / `sudo`，也不用重答问题）。
 - `-Yes` / `--yes`：执行前不再确认。

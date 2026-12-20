@@ -17,6 +17,7 @@
     -ClaudeGroup   auto|on|off：配了链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启，Claude 全系仅走该落地 IP）
     -IntranetDomains 企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 -LanDns）
     -MeshVpn       异地组网兼容（easytier / tailscale / zerotier，逗号隔开或 all）；可配合 -MeshCidrs 网段 与 -MeshDomains 自建中继域名
+    -SafeDirectScope all|claude-only：「安全直连」拒绝范围：all（默认，拒 Google + 全系 AI + Claude）或 claude-only（仅拒 Claude/Anthropic/Persona，适合校园网学术直连）
     -ExportMobile  导出手机端配置到指定目录（生成 ClashMi-Mobile.yaml、Shadowrocket-AI.conf，有链式节点时附带 Shadowrocket-ChainNodes.txt）
     -GameAccel     兼容雷神 / UU 等内核驱动网游加速器：将 TUN strict-route 设为 false（消除 WFP 抢流导致的 Permission denied: getsockopt），并启用「游戏防串流」策略组防漏钩掉进共享机场节点被封号
     -RestartClash  由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
@@ -48,6 +49,7 @@ param(
     [string]$MeshVpn,                                            # 异地组网预设：easytier / tailscale / zerotier（逗号隔开或 all）
     [string]$MeshCidrs,                                          # 异地组网自定义虚拟网段（IPv4 CIDR，掩码 /8 到 /32，多个用逗号隔开）
     [string]$MeshDomains,                                        # 异地组网自定义中继/打洞域名（多个用逗号隔开）
+    [ValidateSet('all', 'claude-only')][string]$SafeDirectScope = 'all', # 安全直连拒绝范围：all（默认）或 claude-only（仅拒绝 Claude）
     [string]$ChainNodes,                                         # 链式代理落地节点：分享链接、文件路径或 keep
     [ValidateSet('auto', 'on', 'off')][string]$ClaudeGroup = 'auto', # 是否为链式落地节点单独建立 Claude 锁死组
     [string]$ExportMobile,                                       # 导出手机端 Clash Mi 与 Shadowrocket 配置到该目录
@@ -1580,9 +1582,11 @@ function Invoke-Verify {
     } else {
         # 对照内嵌模板检查从第一条到敏感规则末尾的顺序和目标，避免前插 MATCH 或同名校园定制版误判。
         $claudeTarget = if ($curText -match '(?m)^  - name: Claude[ \t]*\r?$') { 'Claude' } else { 'AI' }
+        $isClaudeOnlySafe = $isSafeDirect -and ($curText -match '(?m)^[ \t]*#\s*setup-clash-ai safe-direct-scope:\s*claude-only\b')
         $ruleTemplate = if ($isSafeDirect) {
             $safeTarget = if ($curText -match '(?m)^  - name: 直连[ \t]*\r?$') { '直连' } else { 'DIRECT' }
-            $SafeTemplate.Replace('{{SAFE_TARGET}}', $safeTarget)
+            $scopeBlocks = Get-SafeDirectScopeBlocks $(if ($isClaudeOnlySafe) { 'claude-only' } else { 'all' })
+            $SafeTemplate.Replace('{{SAFE_BLOCK_RULES}}', $scopeBlocks.Rules).Replace('{{SAFE_TARGET}}', $safeTarget)
         } else { $Template.Replace('{{CLAUDE_TARGET}}', $claudeTarget) }
         $expected = @(Get-RuleList $ruleTemplate)
         $last = if ($isSafeDirect) { 'IP-ASN,399358,REJECT,no-resolve' } else { 'GEOIP,google,AI,no-resolve' }
@@ -1591,7 +1595,10 @@ function Invoke-Verify {
         $mergedRules = @(Get-RuleList $mergedText)
         if ($end -lt 0 -or $actual.Count -le $end -or ($actual[0..$end] -join "`n") -cne ($expected[0..$end] -join "`n")) {
             Mark '失败' '敏感规则顺序与目标' '与当前模板不符，定制版和旧版需分别核对'
-        } else { Mark '通过' '订阅文件的敏感规则顺序与目标' '与当前模板一致' }
+        } else {
+            $scopeNote = if ($isClaudeOnlySafe) { 'claude-only 模式（仅拦截 Claude / Anthropic / Persona，其余直连）' } else { '与当前模板一致' }
+            Mark '通过' '订阅文件的敏感规则顺序与目标' $scopeNote
+        }
         if (-not $actual.Count -or ($actual -join "`n") -cne ($mergedRules -join "`n")) {
             Mark '失败' '合并文件规则列表' '无法确认与当前订阅一致，请检查覆写或重新激活配置'
         } else { Mark '通过' '合并文件规则列表' '与当前订阅一致' }
@@ -2228,16 +2235,7 @@ profile:
 
 rule-providers:
 {{SHARED_CLAUDE_CORE}}
-{{SHARED_AI_CORE}}
-{{SHARED_AI_EXCLUDE}}
-  ai-list:
-    type: http
-    behavior: domain
-    format: yaml
-    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.yaml'
-    path: ./ruleset/meta-ai-noncn.yaml
-    interval: 86400{{SAFE_RULE_PROXY}}
-  loyal-private:
+{{SAFE_SCOPE_PROVIDERS}}  loyal-private:
     type: http
     behavior: domain
     format: yaml
@@ -2253,24 +2251,7 @@ rule-providers:
     interval: 86400{{SAFE_RULE_PROXY}}
 
 rules:
-  # 高风控项一律 REJECT（含 TCP 与经 QUIC 嗅探识别的 UDP 443）：防止不挂代理时浏览器后台请求带着 Cookie 用真实 IP 连上 Google / AI / KYC；国内直连应用的 QUIC 正常放行。
-  - GEOSITE,google,REJECT
-  - GEOSITE,youtube,REJECT
-  - GEOSITE,google-cn,REJECT
-  - GEOSITE,googlefcm,REJECT
-  - GEOSITE,google-gemini,REJECT
-  - GEOSITE,google-deepmind,REJECT
-  - RULE-SET,claude-core,REJECT
-  - RULE-SET,ai-core,REJECT
-  - GEOSITE,anthropic,REJECT
-  - RULE-SET,ai-exclude,{{SAFE_TARGET}}
-  - RULE-SET,ai-list,REJECT
-  - GEOSITE,category-ai-!cn,REJECT
-  - GEOIP,google,REJECT,no-resolve
-  - IP-CIDR,160.79.104.0/21,REJECT,no-resolve
-  - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve
-  - IP-ASN,399358,REJECT,no-resolve
-{{MESH_RULES}}{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
+{{SAFE_BLOCK_RULES}}{{MESH_RULES}}{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
   - RULE-SET,loyal-private,{{SAFE_TARGET}}
   - GEOSITE,private,{{SAFE_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2288,20 +2269,7 @@ dns:
   direct-nameserver-follow-policy: true
   nameserver: {{SAFE_DNS}}
   nameserver-policy:
-    'rule-set:ai-exclude': {{SAFE_DNS}}
-    # 高风控域名在 DNS 层也直接拒绝解析，杜绝任何上游 DNS 泄露
-    'geosite:google': 'rcode://refused'
-    'geosite:youtube': 'rcode://refused'
-    'geosite:google-cn': 'rcode://refused'
-    'geosite:googlefcm': 'rcode://refused'
-    'geosite:google-gemini': 'rcode://refused'
-    'geosite:google-deepmind': 'rcode://refused'
-    'rule-set:claude-core': 'rcode://refused'
-    'rule-set:ai-core': 'rcode://refused'
-    'geosite:anthropic': 'rcode://refused'
-    'rule-set:ai-list': 'rcode://refused'
-    'geosite:category-ai-!cn': 'rcode://refused'
-{{INTRANET_DNS_POLICY}}{{MESH_DNS_POLICY}}    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
+{{SAFE_BLOCK_DNS}}{{INTRANET_DNS_POLICY}}{{MESH_DNS_POLICY}}    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
     'geosite:private': [{{SAFE_PRIVATE_DNS}}]
 
 {{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}{{MESH_SNIFFER_SKIP}}
@@ -2435,6 +2403,75 @@ function Build-MeshBlocks([string[]]$vpns, [string[]]$cidrs, [string[]]$domains,
     return $res
 }
 
+function Get-SafeDirectScopeBlocks([string]$scope) {
+    if ($scope -eq 'claude-only') {
+        return @{
+            Providers = ''
+            Rules = @(
+                '  # setup-clash-ai safe-direct-scope: claude-only'
+                '  # 仅拒绝 Claude / Anthropic 本体、Persona KYC 与 Anthropic IP/ASN（含 TCP 与经 QUIC 嗅探识别的 UDP 443）；Google、其他 AI 与学术直连均放行。'
+                '  - RULE-SET,claude-core,REJECT'
+                '  - GEOSITE,anthropic,REJECT'
+                '  - IP-CIDR,160.79.104.0/21,REJECT,no-resolve'
+                '  - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve'
+                '  - IP-ASN,399358,REJECT,no-resolve'
+            ) -join "`n" | ForEach-Object { $_ + "`n" }
+            Dns = @(
+                "    # 仅在 DNS 层拒绝 Claude / Anthropic 域名，其余域名走直连解析"
+                "    'rule-set:claude-core': 'rcode://refused'"
+                "    'geosite:anthropic': 'rcode://refused'"
+            ) -join "`n" | ForEach-Object { $_ + "`n" }
+        }
+    }
+    return @{
+        Providers = @(
+            '{{SHARED_AI_CORE}}'
+            '{{SHARED_AI_EXCLUDE}}'
+            '  ai-list:'
+            '    type: http'
+            '    behavior: domain'
+            '    format: yaml'
+            "    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.yaml'"
+            '    path: ./ruleset/meta-ai-noncn.yaml'
+            '    interval: 86400{{SAFE_RULE_PROXY}}'
+        ) -join "`n" | ForEach-Object { $_ + "`n" }
+        Rules = @(
+            '  # 高风控项一律 REJECT（含 TCP 与经 QUIC 嗅探识别的 UDP 443）：防止不挂代理时浏览器后台请求带着 Cookie 用真实 IP 连上 Google / AI / KYC；国内直连应用的 QUIC 正常放行。'
+            '  - GEOSITE,google,REJECT'
+            '  - GEOSITE,youtube,REJECT'
+            '  - GEOSITE,google-cn,REJECT'
+            '  - GEOSITE,googlefcm,REJECT'
+            '  - GEOSITE,google-gemini,REJECT'
+            '  - GEOSITE,google-deepmind,REJECT'
+            '  - RULE-SET,claude-core,REJECT'
+            '  - RULE-SET,ai-core,REJECT'
+            '  - GEOSITE,anthropic,REJECT'
+            '  - RULE-SET,ai-exclude,{{SAFE_TARGET}}'
+            '  - RULE-SET,ai-list,REJECT'
+            '  - GEOSITE,category-ai-!cn,REJECT'
+            '  - GEOIP,google,REJECT,no-resolve'
+            '  - IP-CIDR,160.79.104.0/21,REJECT,no-resolve'
+            '  - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve'
+            '  - IP-ASN,399358,REJECT,no-resolve'
+        ) -join "`n" | ForEach-Object { $_ + "`n" }
+        Dns = @(
+            "    'rule-set:ai-exclude': {{SAFE_DNS}}"
+            "    # 高风控域名在 DNS 层也直接拒绝解析，杜绝任何上游 DNS 泄露"
+            "    'geosite:google': 'rcode://refused'"
+            "    'geosite:youtube': 'rcode://refused'"
+            "    'geosite:google-cn': 'rcode://refused'"
+            "    'geosite:googlefcm': 'rcode://refused'"
+            "    'geosite:google-gemini': 'rcode://refused'"
+            "    'geosite:google-deepmind': 'rcode://refused'"
+            "    'rule-set:claude-core': 'rcode://refused'"
+            "    'rule-set:ai-core': 'rcode://refused'"
+            "    'geosite:anthropic': 'rcode://refused'"
+            "    'rule-set:ai-list': 'rcode://refused'"
+            "    'geosite:category-ai-!cn': 'rcode://refused'"
+        ) -join "`n" | ForEach-Object { $_ + "`n" }
+    }
+}
+
 # ───────────── 主流程 ─────────────
 try {
     if (-not (Test-Path (Join-Path $VergeDir 'profiles.yaml'))) {
@@ -2448,7 +2485,7 @@ try {
         if ($ExportMobile) { Invoke-ExportMobile $ExportMobile }
         Pause-End; return
     }
-    $setupBound = @('DryRun', 'Subscriptions', 'AiKeywords', 'TimeZone', 'AdBlock', 'DualExit', 'DefaultAdapter', 'ClashAdapter', 'LanDns', 'IntranetDomains', 'MeshVpn', 'MeshCidrs', 'MeshDomains', 'ChainNodes', 'GameAccel', 'RestartClash', 'SkipSystem') | Where-Object { $PSBoundParameters.ContainsKey($_) }
+    $setupBound = @('DryRun', 'Subscriptions', 'AiKeywords', 'TimeZone', 'AdBlock', 'DualExit', 'DefaultAdapter', 'ClashAdapter', 'LanDns', 'IntranetDomains', 'MeshVpn', 'MeshCidrs', 'MeshDomains', 'SafeDirectScope', 'ChainNodes', 'GameAccel', 'RestartClash', 'SkipSystem') | Where-Object { $PSBoundParameters.ContainsKey($_) }
     if ($ExportMobile -and $setupBound.Count -eq 0) {
         Invoke-ExportMobile $ExportMobile
         Pause-End; return
@@ -2623,6 +2660,9 @@ try {
         if ($meshDomainList.Count) { $meshParts += "中继域 $($meshDomainList -join '、')" }
         Say ("  异地组网兼容：{0}" -f ($meshParts -join '；'))
     }
+    if ($SafeDirectScope -eq 'claude-only') {
+        Say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
+    }
     if ($SkipSystem) { Say '  系统设置：按 -SkipSystem 不动' }
     else { Say '  系统设置：设时区与对时，并关闭物理网卡的 IPv6（防绕过 Clash 泄露与超时卡顿）' }
     if (-not $DryRun -and -not $Yes) {
@@ -2733,8 +2773,10 @@ try {
         $safeDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $safePrivateDns = if ($LanDns) { "$(YQ $LanDns)" } else { "'system'" }
     }
+    $safeScope = Get-SafeDirectScopeBlocks $SafeDirectScope
     $safeMesh = Build-MeshBlocks $meshVpnList $meshCidrList $meshDomainList $safeTarget $safeDns
-    $safeProfileText = (Expand-Shared $SafeTemplate).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{MESH_RULES}}', $safeMesh.Rules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $safeMesh.FakeIp).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $safeMesh.DnsPolicy).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $safeMesh.SnifferSkip) + "`n"
+    $safeBase = $SafeTemplate.Replace('{{SAFE_SCOPE_PROVIDERS}}', $safeScope.Providers).Replace('{{SAFE_BLOCK_RULES}}', $safeScope.Rules).Replace('{{SAFE_BLOCK_DNS}}', $safeScope.Dns)
+    $safeProfileText = (Expand-Shared $safeBase).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{MESH_RULES}}', $safeMesh.Rules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $safeMesh.FakeIp).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $safeMesh.DnsPolicy).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $safeMesh.SnifferSkip) + "`n"
 
     if ($AdBlock -ne 'on') {
         function Remove-AdBlockRules([string]$t) {
@@ -2954,7 +2996,8 @@ try {
     } else {
         do { $safeUid = 'L' + (-join (1..11 | ForEach-Object { $chars | Get-Random })) } while ($safeUid -eq $uid)
         $safeFile = "$safeUid.yaml"
-        $safeItem = @("- uid: $safeUid", '  type: local', "  name: $SafeDirectName", "  file: $safeFile", '  desc: 拒绝规则覆盖的 AI / KYC / Google 请求，其他流量直连（保持规则模式与 TUN 开启）', "  updated: $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")
+        $safeDesc = if ($SafeDirectScope -eq 'claude-only') { '仅拒绝 Claude / Anthropic / Persona 请求，其余流量直连（保持规则模式与 TUN 开启）' } else { '拒绝规则覆盖的 AI / KYC / Google 请求，其他流量直连（保持规则模式与 TUN 开启）' }
+    $safeItem = @("- uid: $safeUid", '  type: local', "  name: $SafeDirectName", "  file: $safeFile", "  desc: $safeDesc", "  updated: $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")
         $itemsAt = $plines.IndexOf('items:')
         if ($itemsAt -lt 0) { $plines.Add('items:'); $itemsAt = $plines.Count - 1 }
         $insertAt = $plines.Count

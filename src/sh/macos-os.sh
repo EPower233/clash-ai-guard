@@ -312,6 +312,9 @@ main() {
         (( ${#MESH_DOMAIN_LIST[@]} )) && mesh_parts+=("中继域 $(join_by '、' "${MESH_DOMAIN_LIST[@]}")")
         say "  异地组网兼容：$(join_by '；' "${mesh_parts[@]}")"
     fi
+    if [[ $SAFE_DIRECT_SCOPE == claude-only ]]; then
+        say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
+    fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
     else
         local -a sys_text=()

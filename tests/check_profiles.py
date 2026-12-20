@@ -18,7 +18,8 @@ def read_yaml(path):
 
 def check_dns(
     profile, path, chain, safe_direct, *,
-    intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(), is_export=False,
+    intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(),
+    safe_direct_scope="all", is_export=False,
 ):
     dns = profile["dns"]
     policy = dns["nameserver-policy"]
@@ -102,9 +103,17 @@ def check_dns(
     )
     claude = ("rule-set:claude-core", "geosite:anthropic")
     if safe_direct:
-        assert dns["nameserver"] == policy["rule-set:ai-exclude"] == direct, path
-        for key in ai + claude:
+        assert dns["nameserver"] == direct, path
+        for key in claude:
             assert policy[key] == "rcode://refused", (path, key)
+        if safe_direct_scope == "claude-only":
+            assert "rule-set:ai-exclude" not in policy, path
+            for key in ai:
+                assert key not in policy, (path, key)
+        else:
+            assert policy["rule-set:ai-exclude"] == direct, path
+            for key in ai:
+                assert policy[key] == "rcode://refused", (path, key)
         return
 
     def via(group):
@@ -125,21 +134,45 @@ def check_dns(
 
 def check_profile(
     path, ads, chain, *,
-    safe_direct=False, intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(), is_export=False,
+    safe_direct=False, safe_direct_scope="all",
+    intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(), is_export=False,
 ):
     profile = read_yaml(path)
     check_dns(
         profile, path, chain, safe_direct,
         intranet_domains=intranet_domains, lan_dns=lan_dns,
-        mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains, is_export=is_export,
+        mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
+        safe_direct_scope=safe_direct_scope, is_export=is_export,
     )
 
     providers = profile["rule-providers"]
     assert "loyal-private" in providers, path
     assert ("loyal-reject" in providers) == ads, path
     assert any(r.startswith("RULE-SET,loyal-reject,") for r in profile["rules"]) == ads, path
+    if safe_direct:
+        assert "claude-core" in providers, path
+        if safe_direct_scope == "claude-only":
+            for p_name in ("ai-core", "ai-exclude", "ai-list"):
+                assert p_name not in providers, (path, p_name)
+            for r in (
+                "RULE-SET,claude-core,REJECT",
+                "GEOSITE,anthropic,REJECT",
+                "IP-CIDR,160.79.104.0/21,REJECT,no-resolve",
+                "IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve",
+                "IP-ASN,399358,REJECT,no-resolve",
+            ):
+                assert r in profile["rules"], (path, r)
+            for r in ("GEOSITE,google,REJECT", "RULE-SET,ai-core,REJECT", "RULE-SET,ai-list,REJECT"):
+                assert r not in profile["rules"], (path, r)
+        else:
+            for p_name in ("ai-core", "ai-exclude", "ai-list"):
+                assert p_name in providers, (path, p_name)
+            assert "GEOSITE,google,REJECT" in profile["rules"], path
+            assert "RULE-SET,ai-core,REJECT" in profile["rules"], path
 
     groups = {g["name"]: g["proxies"] for g in profile["proxy-groups"] if "proxies" in g}
+    if safe_direct:
+        assert groups["GLOBAL"] == ["REJECT"], path
     if chain:
         assert groups["Claude"] == ["REJECT", CHAIN], path
         assert groups["链式前置"][0] == "REJECT", path
@@ -191,6 +224,7 @@ def main():
     parser.add_argument("--mesh-vpn", default="")
     parser.add_argument("--mesh-cidrs", default="")
     parser.add_argument("--mesh-domains", default="")
+    parser.add_argument("--safe-direct-scope", choices=("all", "claude-only"), default="all")
     args = parser.parse_args()
     intranet = tuple(d.strip().lower().lstrip("+*.") for d in re.split(r"[,;\s]+", args.intranet_domains) if d.strip())
     mesh_vpn_raw = [m.strip().lower() for m in re.split(r"[,;\s]+", args.mesh_vpn) if m.strip()]
@@ -206,6 +240,7 @@ def main():
     )
     check_profile(
         profiles["安全直连"], args.ads, False, safe_direct=True,
+        safe_direct_scope=args.safe_direct_scope,
         intranet_domains=intranet, lan_dns=args.lan_dns,
         mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
     )

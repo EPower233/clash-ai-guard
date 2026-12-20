@@ -156,7 +156,7 @@ EOF
     printf '%s\n' "$comb_manual" > "$out_dir/Combined-Profile.template.yaml"
 
     # 2. 生成 Safe-Direct.template.yaml（手动配置模板）
-    local manual_safe_hdr safe_manual
+    local manual_safe_hdr manual_safe_prov manual_safe_rules manual_safe_dns safe_manual
     IFS= read -r -d '' manual_safe_hdr <<'EOF' || true
 # 安全直连模板：不使用代理节点（例如离开校园网、热点关闭或不想耗代理流量时用），必须保持「规则」模式并开着 TUN。
 # 高风控项（AI 本体、Claude Persona 等海外 KYC、Google 全系、Copilot 接口）在 DNS 与连接两层直接 REJECT，防止真实 IP 与账号 Cookie 泄露；
@@ -164,8 +164,56 @@ EOF
 # 注意：不要切到 Clash Verge 首页的「直连（Direct）」模式——Mihomo 的 Direct 模式会跳过所有规则，拦不住任何请求。
 EOF
     manual_safe_hdr=${manual_safe_hdr%$'\n'}
+    IFS= read -r -d '' manual_safe_prov <<'EOF' || true
+{{SHARED_AI_CORE}}
+{{SHARED_AI_EXCLUDE}}
+  ai-list:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.yaml'
+    path: ./ruleset/meta-ai-noncn.yaml
+    interval: 86400{{SAFE_RULE_PROXY}}
+EOF
+    IFS= read -r -d '' manual_safe_rules <<'EOF' || true
+  # 高风控项一律 REJECT（含 TCP 与经 QUIC 嗅探识别的 UDP 443）：防止不挂代理时浏览器后台请求带着 Cookie 用真实 IP 连上 Google / AI / KYC；国内直连应用的 QUIC 正常放行。
+  - GEOSITE,google,REJECT
+  - GEOSITE,youtube,REJECT
+  - GEOSITE,google-cn,REJECT
+  - GEOSITE,googlefcm,REJECT
+  - GEOSITE,google-gemini,REJECT
+  - GEOSITE,google-deepmind,REJECT
+  - RULE-SET,claude-core,REJECT
+  - RULE-SET,ai-core,REJECT
+  - GEOSITE,anthropic,REJECT
+  - RULE-SET,ai-exclude,{{SAFE_TARGET}}
+  - RULE-SET,ai-list,REJECT
+  - GEOSITE,category-ai-!cn,REJECT
+  - GEOIP,google,REJECT,no-resolve
+  - IP-CIDR,160.79.104.0/21,REJECT,no-resolve
+  - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve
+  - IP-ASN,399358,REJECT,no-resolve
+EOF
+    IFS= read -r -d '' manual_safe_dns <<'EOF' || true
+    'rule-set:ai-exclude': {{SAFE_DNS}}
+    # 高风控域名在 DNS 层也直接拒绝解析，杜绝任何上游 DNS 泄露
+    'geosite:google': 'rcode://refused'
+    'geosite:youtube': 'rcode://refused'
+    'geosite:google-cn': 'rcode://refused'
+    'geosite:googlefcm': 'rcode://refused'
+    'geosite:google-gemini': 'rcode://refused'
+    'geosite:google-deepmind': 'rcode://refused'
+    'rule-set:claude-core': 'rcode://refused'
+    'rule-set:ai-core': 'rcode://refused'
+    'geosite:anthropic': 'rcode://refused'
+    'rule-set:ai-list': 'rcode://refused'
+    'geosite:category-ai-!cn': 'rcode://refused'
+EOF
 
     replace_tok "$safe_tmpl" '{{BUILD_SAFE_HEADER}}' "$manual_safe_hdr"; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{SAFE_SCOPE_PROVIDERS}}' "$manual_safe_prov"; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{SAFE_BLOCK_RULES}}' "$manual_safe_rules"; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{SAFE_BLOCK_DNS}}' "$manual_safe_dns"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_PROXIES}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_GROUP}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{AD_PROXIES}}' '[PASS, REJECT]'; safe_manual=$REPLY_STR

@@ -5,7 +5,7 @@ SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
 DEFAULT_IF='' CLASH_IF='' LAN_DNS='' INTRANET_DOMAINS='' CLASH_DIR='' MIHOMO=''
 MESH_VPN='' MESH_CIDRS='' MESH_DOMAINS=''
 INTRANET_LIST=() MESH_VPN_LIST=() MESH_CIDR_LIST=() MESH_DOMAIN_LIST=()
-CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE=''
+CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE='' SAFE_DIRECT_SCOPE='all'
 SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
 
 usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
@@ -22,7 +22,7 @@ while (( $# )); do
         --restart-clash) RESTART_CLASH=1 FULL_SETUP_SET=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--mesh-vpn|--mesh-cidrs|--mesh-domains|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
+        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--mesh-vpn|--mesh-cidrs|--mesh-domains|--safe-direct-scope|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
             if (( ! has_val )); then
                 (( $# >= 2 )) || { echo "参数 $opt 后面要跟一个值" >&2; exit 2; }
                 val=$2; shift
@@ -40,6 +40,7 @@ while (( $# )); do
                 --mesh-vpn) MESH_VPN=$val FULL_SETUP_SET=1 ;;
                 --mesh-cidrs) MESH_CIDRS=$val FULL_SETUP_SET=1 ;;
                 --mesh-domains) MESH_DOMAINS=$val FULL_SETUP_SET=1 ;;
+                --safe-direct-scope) SAFE_DIRECT_SCOPE=$val FULL_SETUP_SET=1 ;;
                 --chain-nodes) CHAIN_NODES=$val CHAIN_NODES_SET=1 FULL_SETUP_SET=1 ;;
                 --claude-group) CLAUDE_GROUP=$val FULL_SETUP_SET=1 ;;
                 --export-mobile) EXPORT_MOBILE=$val ;;
@@ -54,6 +55,7 @@ if (( DRY_RUN && UPDATE_NODES )); then echo '--dry-run 与 --update-nodes 不能
 [[ -z $ADBLOCK || $ADBLOCK == on || $ADBLOCK == off ]] || { echo '--adblock 只能是 on 或 off' >&2; exit 2; }
 [[ -z $DUAL_EXIT || $DUAL_EXIT =~ ^(no|all|split|yes)$ ]] || { echo '--dual-exit 只能是 no、all 或 split' >&2; exit 2; }
 [[ $CLAUDE_GROUP =~ ^(auto|on|off)$ ]] || { echo '--claude-group 只能是 auto、on 或 off' >&2; exit 2; }
+[[ $SAFE_DIRECT_SCOPE =~ ^(all|claude-only)$ ]] || { echo '--safe-direct-scope 只能是 all 或 claude-only' >&2; exit 2; }
 [[ $DUAL_EXIT == yes ]] && DUAL_EXIT=all
 
 VERGE_DIR=${CLASH_DIR:-$DEFAULT_VERGE_DIR}
@@ -849,11 +851,22 @@ verify_local_state() {
         mark 失败 'DNS 策略组' '无法核对 DNS 出口引用'
     fi
     if (( SAFE_ACTIVE )); then
-        grep -q '^  - GEOSITE,google,REJECT$' "$profile" &&
-        grep -q '^  - RULE-SET,claude-core,REJECT$' "$profile" &&
-        grep -q '^  - RULE-SET,ai-core,REJECT$' "$profile" &&
-        grep -A2 '^  - name: GLOBAL$' "$profile" | grep -q '^    proxies: \[REJECT\]$' ||
-            mark 失败 '安全直连关键规则' '不符合通用安全直连配置，定制版本需单独验收'
+        if grep -q '^[[:space:]]*#[[:space:]]*setup-clash-ai safe-direct-scope:[[:space:]]*claude-only' "$profile"; then
+            grep -q '^  - RULE-SET,claude-core,REJECT$' "$profile" &&
+            grep -q '^  - GEOSITE,anthropic,REJECT$' "$profile" &&
+            grep -q '^  - IP-CIDR,160\.79\.104\.0/21,REJECT,no-resolve$' "$profile" &&
+            grep -q '^  - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve$' "$profile" &&
+            grep -q '^  - IP-ASN,399358,REJECT,no-resolve$' "$profile" &&
+            grep -A2 '^  - name: GLOBAL$' "$profile" | grep -q '^    proxies: \[REJECT\]$' &&
+                mark 通过 '安全直连关键规则' 'claude-only 模式（仅拦截 Claude / Anthropic / Persona，其余直连）' ||
+                mark 失败 '安全直连关键规则' '不符合 claude-only 安全直连配置，请完整重跑'
+        else
+            grep -q '^  - GEOSITE,google,REJECT$' "$profile" &&
+            grep -q '^  - RULE-SET,claude-core,REJECT$' "$profile" &&
+            grep -q '^  - RULE-SET,ai-core,REJECT$' "$profile" &&
+            grep -A2 '^  - name: GLOBAL$' "$profile" | grep -q '^    proxies: \[REJECT\]$' ||
+                mark 失败 '安全直连关键规则' '不符合通用安全直连配置，定制版本需单独验收'
+        fi
     else
         local target=AI
         grep -q '^  - name: Claude$' "$profile" && target=Claude
@@ -1165,8 +1178,74 @@ build_and_validate_profiles() {
     elif [[ -n $LAN_DNS ]]; then
         safe_private_dns="$(yq "$LAN_DNS")"
     fi
+    local safe_scope_providers='' safe_block_rules='' safe_block_dns=''
+    if [[ $SAFE_DIRECT_SCOPE == claude-only ]]; then
+        IFS= read -r -d '' safe_block_rules <<'YAML' || true
+  # setup-clash-ai safe-direct-scope: claude-only
+  # 仅拒绝 Claude / Anthropic 本体、Persona KYC 与 Anthropic IP/ASN（含 TCP 与经 QUIC 嗅探识别的 UDP 443）；Google、其他 AI 与学术直连均放行。
+  - RULE-SET,claude-core,REJECT
+  - GEOSITE,anthropic,REJECT
+  - IP-CIDR,160.79.104.0/21,REJECT,no-resolve
+  - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve
+  - IP-ASN,399358,REJECT,no-resolve
+YAML
+        IFS= read -r -d '' safe_block_dns <<'YAML' || true
+    # 仅在 DNS 层拒绝 Claude / Anthropic 域名，其余域名走直连解析
+    'rule-set:claude-core': 'rcode://refused'
+    'geosite:anthropic': 'rcode://refused'
+YAML
+    else
+        IFS= read -r -d '' safe_scope_providers <<'YAML' || true
+{{SHARED_AI_CORE}}
+{{SHARED_AI_EXCLUDE}}
+  ai-list:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.yaml'
+    path: ./ruleset/meta-ai-noncn.yaml
+    interval: 86400{{SAFE_RULE_PROXY}}
+YAML
+        IFS= read -r -d '' safe_block_rules <<'YAML' || true
+  # 高风控项一律 REJECT（含 TCP 与经 QUIC 嗅探识别的 UDP 443）：防止不挂代理时浏览器后台请求带着 Cookie 用真实 IP 连上 Google / AI / KYC；国内直连应用的 QUIC 正常放行。
+  - GEOSITE,google,REJECT
+  - GEOSITE,youtube,REJECT
+  - GEOSITE,google-cn,REJECT
+  - GEOSITE,googlefcm,REJECT
+  - GEOSITE,google-gemini,REJECT
+  - GEOSITE,google-deepmind,REJECT
+  - RULE-SET,claude-core,REJECT
+  - RULE-SET,ai-core,REJECT
+  - GEOSITE,anthropic,REJECT
+  - RULE-SET,ai-exclude,{{SAFE_TARGET}}
+  - RULE-SET,ai-list,REJECT
+  - GEOSITE,category-ai-!cn,REJECT
+  - GEOIP,google,REJECT,no-resolve
+  - IP-CIDR,160.79.104.0/21,REJECT,no-resolve
+  - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve
+  - IP-ASN,399358,REJECT,no-resolve
+YAML
+        IFS= read -r -d '' safe_block_dns <<'YAML' || true
+    'rule-set:ai-exclude': {{SAFE_DNS}}
+    # 高风控域名在 DNS 层也直接拒绝解析，杜绝任何上游 DNS 泄露
+    'geosite:google': 'rcode://refused'
+    'geosite:youtube': 'rcode://refused'
+    'geosite:google-cn': 'rcode://refused'
+    'geosite:googlefcm': 'rcode://refused'
+    'geosite:google-gemini': 'rcode://refused'
+    'geosite:google-deepmind': 'rcode://refused'
+    'rule-set:claude-core': 'rcode://refused'
+    'rule-set:ai-core': 'rcode://refused'
+    'geosite:anthropic': 'rcode://refused'
+    'rule-set:ai-list': 'rcode://refused'
+    'geosite:category-ai-!cn': 'rcode://refused'
+YAML
+    fi
     build_mesh_blocks "$safe_target" "$safe_dns"
-    expand_shared "$SAFE_TEMPLATE"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_TEMPLATE" '{{SAFE_SCOPE_PROVIDERS}}' "$safe_scope_providers"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_BLOCK_RULES}}' "$safe_block_rules"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_BLOCK_DNS}}' "$safe_block_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
+    expand_shared "$SAFE_PROFILE_TEXT"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PROXIES}}' "$safe_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_GROUP}}' "$safe_group"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{AD_PROXIES}}' "$ad_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
@@ -1318,7 +1397,9 @@ write_verge_and_profiles() {
             [[ $safe_uid != "$uid" ]] && break
         done
         safe_file="$safe_uid.yaml"
-        local -a safe_item=("- uid: $safe_uid" '  type: local' "  name: $SAFE_DIRECT_NAME" "  file: $safe_file" '  desc: 拒绝规则覆盖的 AI / KYC / Google 请求，其他流量直连（保持规则模式与 TUN 开启）' "  updated: $(date +%s)")
+        local safe_desc='拒绝规则覆盖的 AI / KYC / Google 请求，其他流量直连（保持规则模式与 TUN 开启）'
+    [[ $SAFE_DIRECT_SCOPE == claude-only ]] && safe_desc='仅拒绝 Claude / Anthropic / Persona 请求，其余流量直连（保持规则模式与 TUN 开启）'
+    local -a safe_item=("- uid: $safe_uid" '  type: local' "  name: $SAFE_DIRECT_NAME" "  file: $safe_file" "  desc: $safe_desc" "  updated: $(date +%s)")
         items_at=-1
         for i in "${!LINES[@]}"; do
             [[ ${LINES[i]} =~ ^items:[[:space:]]*\[\][[:space:]]*$ ]] && LINES[i]='items:'
