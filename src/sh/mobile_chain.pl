@@ -882,7 +882,10 @@ if ($cmd eq 'export-mobile') {
 
     my @clean_rules;
     my %rs_target;
+    my $in_intranet = 0;
     for my $l (@{$sections{rules} // []}) {
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
+        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
         next if $l =~ /^\s*-\s*PROCESS-NAME,/;
         next if $l =~ /,(?:Minecraft兜底|游戏防串流)(?:\s|,|$)/;
         next if $l =~ /^\s*-\s*IP-ASN,/;
@@ -897,7 +900,10 @@ if ($cmd eq 'export-mobile') {
     }
 
     my @clean_dns;
+    $in_intranet = 0;
     for my $l (@{$sections{dns} // []}) {
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
+        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
         next if $l =~ /^\s*listen:\s*/;
         my $dl = $l;
         if ($legacy_dns && $dl =~ /^\s*# DNS 规则表第 4 条：.*经 DNS 层节点/) {
@@ -915,7 +921,14 @@ if ($cmd eq 'export-mobile') {
         push @clean_dns, $dl;
     }
 
-    my $sniffer_block = $sections{sniffer} ? ("sniffer:\n" . join("\n", @{$sections{sniffer}})) : "sniffer:\n  enable: true";
+    my @clean_sniffer;
+    $in_intranet = 0;
+    for my $l (@{$sections{sniffer} // []}) {
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
+        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        push @clean_sniffer, $l;
+    }
+    my $sniffer_block = @clean_sniffer ? ("sniffer:\n" . join("\n", @clean_sniffer)) : "sniffer:\n  enable: true";
     my $clash_mi_text = join("\n",
         "# Clash Mi / FlClash / Mihomo 移动端专用配置（由 $script_name 从桌面端「组合配置」自动导出）",
         "# 已将所有内联订阅节点扁平化，并剥离桌面双网卡绑定（interface-name）、进程规则与校园网内网 DNS，手机 Wi-Fi / 5G 蜂窝网络通用。",

@@ -62,7 +62,7 @@ rules:
   - IP-CIDR,160.79.104.0/21,REJECT,no-resolve
   - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve
   - IP-ASN,399358,REJECT,no-resolve
-  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
+{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
   - RULE-SET,loyal-private,{{SAFE_TARGET}}
   - GEOSITE,private,{{SAFE_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -74,7 +74,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-{{SHARED_FAKE_IP_FILTER}}
+{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}
   default-nameserver: [223.5.5.5, 119.29.29.29]
   direct-nameserver: {{SAFE_DNS}}
   direct-nameserver-follow-policy: true
@@ -93,7 +93,7 @@ dns:
     'geosite:anthropic': 'rcode://refused'
     'rule-set:ai-list': 'rcode://refused'
     'geosite:category-ai-!cn': 'rcode://refused'
-    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
+{{INTRANET_DNS_POLICY}}    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
     'geosite:private': [{{SAFE_PRIVATE_DNS}}]
 
-{{SHARED_SNIFFER}}
+{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}

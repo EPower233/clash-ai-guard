@@ -182,7 +182,7 @@ rules:
   - DOMAIN-SUFFIX,stellarfrp.top,{{DIRECT_TARGET}}
   - IP-CIDR,26.0.0.0/8,{{DIRECT_TARGET}},no-resolve
   - AND,((OR,((PROCESS-NAME,javaw.exe),(PROCESS-NAME,java.exe),(PROCESS-NAME,java),(PROCESS-NAME,Minecraft.Windows.exe),(DST-PORT,25565),(DST-PORT,19132))),(OR,((RULE-SET,loyal-private),(GEOSITE,private),(RULE-SET,loyal-direct),(RULE-SET,loyal-lancidr),(GEOIP,private),(IP-CIDR,26.0.0.0/8,no-resolve),(RULE-SET,loyal-cncidr),(GEOIP,CN)))),{{DIRECT_TARGET}}
-{{GAME_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
+{{GAME_RULES}}{{INTRANET_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,{{DIRECT_TARGET}}
   - GEOSITE,private,{{DIRECT_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -205,7 +205,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-{{SHARED_FAKE_IP_FILTER}}
+{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
   # 固定例外：代理节点自身的地址，直连国内加密 DNS（阿里 + 腾讯）。
@@ -232,7 +232,7 @@ dns:
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     # 2. 局域网、私有域名仅查询指定内网或系统 DNS，不并发提交给公共 DoH
-    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
+{{INTRANET_DNS_POLICY}}    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
     'geosite:private': [{{PRIVATE_DNS}}]
     # 3. 国内域名 → 国内加密 DNS 直连
     '+.leigod.com': {{DIRECT_DNS}}
@@ -248,4 +248,4 @@ dns:
     '+.stellarfrp.top': {{DIRECT_DNS}}
     'rule-set:loyal-direct': {{DIRECT_DNS}}
 
-{{SHARED_SNIFFER}}
+{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}

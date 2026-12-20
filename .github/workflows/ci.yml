@@ -182,3 +182,8 @@ jobs:
           # Positive control for the provider and rule omitted above.
           "${install[@]}" --adblock on --export-mobile "$SANDBOX/ads-on"
           "${check[@]}" --ads --export "$SANDBOX/ads-on"
+
+          # Split-horizon intranet domains: injected on desktop, cleanly stripped on mobile export.
+          "${install[@]}" --adblock off --intranet-domains 'example.edu.cn,+.corp.internal' --lan-dns 198.51.100.53 --export-mobile "$SANDBOX/intranet-export"
+          "${check[@]}" --intranet-domains 'example.edu.cn,corp.internal' --lan-dns 198.51.100.53 --export "$SANDBOX/intranet-export"
+          "$MIHOMO" -t -d "$SANDBOX" -f "$SANDBOX/intranet-export/ClashMi-Mobile.yaml"

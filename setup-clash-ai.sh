@@ -15,6 +15,7 @@
 #   --claude-group auto|on|off    默认 auto 在有链式节点时建立「Claude」组，首项 REJECT
 #   --export-mobile 目录          导出手机端配置（ClashMi-Mobile.yaml 与 Shadowrocket-AI.conf）到指定目录
 #   --dual-exit no|all|split      双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址
+#   --intranet-domains 域名列表   企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 --lan-dns）
 #   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组。会减弱路由隔离
 #   --restart-clash           由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
 #   --clash-dir 目录          Clash Verge 配置目录不在默认位置时
@@ -48,7 +49,8 @@ DEFAULT_VERGE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/io.github.clash-verge-re
 umask 077
 DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
 SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
-DEFAULT_IF='' CLASH_IF='' LAN_DNS='' CLASH_DIR='' MIHOMO=''
+DEFAULT_IF='' CLASH_IF='' LAN_DNS='' INTRANET_DOMAINS='' CLASH_DIR='' MIHOMO=''
+INTRANET_LIST=()
 CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE=''
 SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
 
@@ -66,7 +68,7 @@ while (( $# )); do
         --restart-clash) RESTART_CLASH=1 FULL_SETUP_SET=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
+        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
             if (( ! has_val )); then
                 (( $# >= 2 )) || { echo "参数 $opt 后面要跟一个值" >&2; exit 2; }
                 val=$2; shift
@@ -80,6 +82,7 @@ while (( $# )); do
                 --default-if|--wired) DEFAULT_IF=$val FULL_SETUP_SET=1 ;;   # --wired / --wifi / --gateway 是兼容旧写法
                 --clash-if|--wifi) CLASH_IF=$val FULL_SETUP_SET=1 ;;
                 --lan-dns|--gateway) LAN_DNS=$val FULL_SETUP_SET=1 ;;
+                --intranet-domains) INTRANET_DOMAINS=$val FULL_SETUP_SET=1 ;;
                 --chain-nodes) CHAIN_NODES=$val CHAIN_NODES_SET=1 FULL_SETUP_SET=1 ;;
                 --claude-group) CLAUDE_GROUP=$val FULL_SETUP_SET=1 ;;
                 --export-mobile) EXPORT_MOBILE=$val ;;
@@ -120,6 +123,39 @@ unquote() { local s; s=$(trim "$1"); s=${s#\'}; s=${s%\'}; s=${s#\"}; s=${s%\"};
 join_by() { local sep=$1 out=''; shift; (( $# )) || return 0; out=$1; shift; local x; for x in "$@"; do out="${out}${sep}${x}"; done; printf '%s' "$out"; }
 count_lines() { grep -c ''; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+is_valid_ipv4() {
+    local ip=$1 a b c d extra
+    [[ $ip =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -r a b c d extra <<< "$ip"
+    [[ -z ${extra:-} ]] || return 1
+    [[ $a != 0[0-9]* && $b != 0[0-9]* && $c != 0[0-9]* && $d != 0[0-9]* ]] || return 1
+    (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
+}
+resolve_intranet_domains() {
+    INTRANET_LIST=()
+    [[ -n $INTRANET_DOMAINS ]] || return 0
+    local normalized tok dom existing dup
+    local re_dom='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'
+    normalized=$(printf '%s\n' "$INTRANET_DOMAINS" | tr ',;\r\t ' '\n\n\n\n\n')
+    while IFS= read -r tok; do
+        tok=$(trim "$tok")
+        [[ -n $tok ]] || continue
+        dom=$(lower "$tok")
+        dom=${dom#+}
+        dom=${dom#\*}
+        dom=${dom#.}
+        (( ${#dom} <= 253 )) && [[ $dom =~ $re_dom ]] || die "内网域名「${tok}」格式无效：请填写标准多级域名（如 example.edu.cn）。"
+        dup=0
+        if (( ${#INTRANET_LIST[@]} )); then
+            for existing in "${INTRANET_LIST[@]}"; do
+                [[ $existing == "$dom" ]] && { dup=1; break; }
+            done
+        fi
+        (( dup )) || INTRANET_LIST+=("$dom")
+    done <<< "$normalized"
+}
+if [[ -n $LAN_DNS ]]; then is_valid_ipv4 "$LAN_DNS" || die "局域网 DNS「${LAN_DNS}」不是合法的 IPv4 地址。"; fi
+resolve_intranet_domains
 
 # 结果放在 REPLY_VAL；读不到输入（EOF）时返回 1 并用默认值
 ask() {
@@ -1907,7 +1943,10 @@ if ($cmd eq 'export-mobile') {
 
     my @clean_rules;
     my %rs_target;
+    my $in_intranet = 0;
     for my $l (@{$sections{rules} // []}) {
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
+        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
         next if $l =~ /^\s*-\s*PROCESS-NAME,/;
         next if $l =~ /,(?:Minecraft兜底|游戏防串流)(?:\s|,|$)/;
         next if $l =~ /^\s*-\s*IP-ASN,/;
@@ -1922,7 +1961,10 @@ if ($cmd eq 'export-mobile') {
     }
 
     my @clean_dns;
+    $in_intranet = 0;
     for my $l (@{$sections{dns} // []}) {
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
+        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
         next if $l =~ /^\s*listen:\s*/;
         my $dl = $l;
         if ($legacy_dns && $dl =~ /^\s*# DNS 规则表第 4 条：.*经 DNS 层节点/) {
@@ -1940,7 +1982,14 @@ if ($cmd eq 'export-mobile') {
         push @clean_dns, $dl;
     }
 
-    my $sniffer_block = $sections{sniffer} ? ("sniffer:\n" . join("\n", @{$sections{sniffer}})) : "sniffer:\n  enable: true";
+    my @clean_sniffer;
+    $in_intranet = 0;
+    for my $l (@{$sections{sniffer} // []}) {
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*intranet-begin\b/) { $in_intranet = 1; next; }
+        if ($in_intranet) { $in_intranet = 0 if $l =~ /^\s*#\s*setup-clash-ai:\s*intranet-end\b/; next; }
+        push @clean_sniffer, $l;
+    }
+    my $sniffer_block = @clean_sniffer ? ("sniffer:\n" . join("\n", @clean_sniffer)) : "sniffer:\n  enable: true";
     my $clash_mi_text = join("\n",
         "# Clash Mi / FlClash / Mihomo 移动端专用配置（由 $script_name 从桌面端「组合配置」自动导出）",
         "# 已将所有内联订阅节点扁平化，并剥离桌面双网卡绑定（interface-name）、进程规则与校园网内网 DNS，手机 Wi-Fi / 5G 蜂窝网络通用。",
@@ -2358,7 +2407,7 @@ rules:
   - DOMAIN-SUFFIX,stellarfrp.top,{{DIRECT_TARGET}}
   - IP-CIDR,26.0.0.0/8,{{DIRECT_TARGET}},no-resolve
   - AND,((OR,((PROCESS-NAME,javaw.exe),(PROCESS-NAME,java.exe),(PROCESS-NAME,java),(PROCESS-NAME,Minecraft.Windows.exe),(DST-PORT,25565),(DST-PORT,19132))),(OR,((RULE-SET,loyal-private),(GEOSITE,private),(RULE-SET,loyal-direct),(RULE-SET,loyal-lancidr),(GEOIP,private),(IP-CIDR,26.0.0.0/8,no-resolve),(RULE-SET,loyal-cncidr),(GEOIP,CN)))),{{DIRECT_TARGET}}
-{{GAME_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
+{{GAME_RULES}}{{INTRANET_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,{{DIRECT_TARGET}}
   - GEOSITE,private,{{DIRECT_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2381,7 +2430,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-{{SHARED_FAKE_IP_FILTER}}
+{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
   # 固定例外：代理节点自身的地址，直连国内加密 DNS（阿里 + 腾讯）。
@@ -2408,7 +2457,7 @@ dns:
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     # 2. 局域网、私有域名仅查询指定内网或系统 DNS，不并发提交给公共 DoH
-    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
+{{INTRANET_DNS_POLICY}}    'rule-set:loyal-private': [{{PRIVATE_DNS}}]
     'geosite:private': [{{PRIVATE_DNS}}]
     # 3. 国内域名 → 国内加密 DNS 直连
     '+.leigod.com': {{DIRECT_DNS}}
@@ -2424,7 +2473,7 @@ dns:
     '+.stellarfrp.top': {{DIRECT_DNS}}
     'rule-set:loyal-direct': {{DIRECT_DNS}}
 
-{{SHARED_SNIFFER}}
+{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}
 YAML
 TEMPLATE=${TEMPLATE%$'\n'}
 
@@ -2495,7 +2544,7 @@ rules:
   - IP-CIDR,160.79.104.0/21,REJECT,no-resolve
   - IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve
   - IP-ASN,399358,REJECT,no-resolve
-  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
+{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
   - RULE-SET,loyal-private,{{SAFE_TARGET}}
   - GEOSITE,private,{{SAFE_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2507,7 +2556,7 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
-{{SHARED_FAKE_IP_FILTER}}
+{{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}
   default-nameserver: [223.5.5.5, 119.29.29.29]
   direct-nameserver: {{SAFE_DNS}}
   direct-nameserver-follow-policy: true
@@ -2526,10 +2575,10 @@ dns:
     'geosite:anthropic': 'rcode://refused'
     'rule-set:ai-list': 'rcode://refused'
     'geosite:category-ai-!cn': 'rcode://refused'
-    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
+{{INTRANET_DNS_POLICY}}    'rule-set:loyal-private': [{{SAFE_PRIVATE_DNS}}]
     'geosite:private': [{{SAFE_PRIVATE_DNS}}]
 
-{{SHARED_SNIFFER}}
+{{SHARED_SNIFFER}}{{INTRANET_SNIFFER_SKIP}}
 YAML
 SAFE_TEMPLATE=${SAFE_TEMPLATE%$'\n'}
 
@@ -2657,6 +2706,8 @@ build_and_validate_profiles() {
         private_dns="$(yq "${LAN_DNS}#直连")"
     elif [[ $DUAL_EXIT == all ]]; then
         private_dns="$(yq "$LAN_DNS")"
+    elif [[ -n $LAN_DNS ]]; then
+        private_dns="$(yq "$LAN_DNS")"
     else
         private_dns="'system'"
     fi
@@ -2681,6 +2732,25 @@ build_and_validate_profiles() {
         printf -v game_group "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。\n  - name: 游戏防串流\n    type: select\n    proxies: [REJECT, %s]\n" "$direct_target"
         printf -v game_rules "  # 海外游戏防串流：加速器漏钩或忘开时拦下非国内/局域网的海外 MC / Hypixel 连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。\n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流\n  - DST-PORT,25565,游戏防串流\n"
     fi
+    local intranet_rules='' intranet_fake_ip='' intranet_dns_policy='' intranet_sniffer_skip=''
+    if (( ${#INTRANET_LIST[@]} )); then
+        local intranet_dns="'system'" d
+        [[ -n $LAN_DNS ]] && intranet_dns="$(yq "${LAN_DNS}#DIRECT")"
+        intranet_rules=$'  # setup-clash-ai: intranet-begin\n  # 企业 / 校园网内外网分离域名：走系统路由表 DIRECT（避免命中绑定单网卡的直连组）\n'
+        intranet_fake_ip=$'\n    # setup-clash-ai: intranet-begin'
+        intranet_dns_policy=$'    # setup-clash-ai: intranet-begin\n'
+        intranet_sniffer_skip=$'\n    # setup-clash-ai: intranet-begin'
+        for d in "${INTRANET_LIST[@]}"; do
+            intranet_rules+="  - DOMAIN-SUFFIX,${d},DIRECT"$'\n'
+            intranet_fake_ip+=$'\n'"    - '+.${d}'"
+            intranet_dns_policy+="    '+.${d}': [${intranet_dns}]"$'\n'
+            intranet_sniffer_skip+=$'\n'"    - '+.${d}'"
+        done
+        intranet_rules+=$'  # setup-clash-ai: intranet-end\n'
+        intranet_fake_ip+=$'\n    # setup-clash-ai: intranet-end'
+        intranet_dns_policy+=$'    # setup-clash-ai: intranet-end\n'
+        intranet_sniffer_skip+=$'\n    # setup-clash-ai: intranet-end'
+    fi
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{TOP_PROXIES}}' "$top_proxies"; PROFILE_TEXT=$REPLY_STR
@@ -2696,9 +2766,13 @@ build_and_validate_profiles() {
     replace_tok "$PROFILE_TEXT" '{{CLAUDE_TARGET}}' "$claude_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_TARGET}}' "$direct_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{GAME_RULES}}' "$game_rules"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PROXY_DNS}}' "$proxy_dns"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_DNS}}' "$direct_dns"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_DNS_POLICY}}' "$intranet_dns_policy"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PRIVATE_DNS}}' "$private_dns"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_SNIFFER_SKIP}}' "$intranet_sniffer_skip"; PROFILE_TEXT=$REPLY_STR
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     local safe_proxies='' safe_group='' safe_target='DIRECT' safe_rule_proxy=''
@@ -2712,6 +2786,8 @@ build_and_validate_profiles() {
         safe_rule_proxy=$'\n    proxy: 直连'
         safe_dns="['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
         safe_private_dns="$(yq "${LAN_DNS}#直连")"
+    elif [[ -n $LAN_DNS ]]; then
+        safe_private_dns="$(yq "$LAN_DNS")"
     fi
     expand_shared "$SAFE_TEMPLATE"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PROXIES}}' "$safe_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
@@ -2719,8 +2795,12 @@ build_and_validate_profiles() {
     replace_tok "$SAFE_PROFILE_TEXT" '{{AD_PROXIES}}' "$ad_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_TARGET}}' "$safe_target"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_RULE_PROXY}}' "$safe_rule_proxy"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_DNS}}' "$safe_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_DNS_POLICY}}' "$intranet_dns_policy"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PRIVATE_DNS}}' "$safe_private_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_SNIFFER_SKIP}}' "$intranet_sniffer_skip"; SAFE_PROFILE_TEXT=$REPLY_STR
 
     if [[ $ADBLOCK != on ]]; then
         PROFILE_TEXT=$(without_adblock <<< "$PROFILE_TEXT") || die '移除广告规则失败。'
@@ -3252,8 +3332,7 @@ main() {
             else ask "没读到「$lan_if」的 DNS。运行 resolvectl dns 或 nmcli device show，把「$lan_if」的 DNS 填在这里" ''; fi
             LAN_DNS=$REPLY_VAL
         fi
-        local re_ip='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-        [[ $LAN_DNS =~ $re_ip ]] || die "局域网 DNS「$LAN_DNS」不是 IPv4 地址。"
+        is_valid_ipv4 "$LAN_DNS" || die "局域网 DNS「$LAN_DNS」不是合法的 IPv4 地址。"
     fi
 
     # 6. 链式代理与独立 Claude 组
@@ -3269,6 +3348,9 @@ main() {
     say "  时区：$TIMEZONE；广告拦截默认：$ADBLOCK；双出口：$dual_text"
     if [[ -n $CHAIN_NAMES_PLAIN ]]; then
         say "  链式代理：${CHAIN_NAMES_PLAIN}（经「链式前置」中转；独立 Claude 锁死组：$( (( ENABLE_CLAUDE_GROUP )) && echo 开启 || echo '关闭，并入 AI 组' )）"
+    fi
+    if (( ${#INTRANET_LIST[@]} )); then
+        say "  内网分离域名：$(join_by '、' "${INTRANET_LIST[@]}")（DNS：${LAN_DNS:-system}）"
     fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
     else say '  系统设置：设时区与对时，仅关闭当前默认出口或选中双出口活动档案的 IPv6，双出口调整跃点数'; fi

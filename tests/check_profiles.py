@@ -16,18 +16,37 @@ def read_yaml(path):
     return yaml.safe_load(path.read_text(encoding="utf-8-sig"))
 
 
-def check_dns(profile, path, chain, safe_direct):
+def check_dns(profile, path, chain, safe_direct, *, intranet_domains=(), lan_dns="", is_export=False):
     dns = profile["dns"]
     policy = dns["nameserver-policy"]
     names = {group["name"] for group in profile["proxy-groups"]}
     assert "DNS" not in names and "#DNS" not in str(dns), path
     assert dns["enable"] is True and dns["direct-nameserver-follow-policy"] is True, path
 
-    # CI uses a single interface and no custom LAN resolver.
     direct = ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"]
     assert dns["direct-nameserver"] == direct, path
+    expected_private = ["system"] if (is_export or not lan_dns) else [lan_dns]
     for key in ("rule-set:loyal-private", "geosite:private"):
-        assert policy[key] == ["system"], (path, key, policy[key])
+        assert policy[key] == expected_private, (path, key, policy[key])
+
+    fake_ip_filter = dns.get("fake-ip-filter", [])
+    skip_domain = profile.get("sniffer", {}).get("skip-domain", [])
+    expected_intranet_dns = [f"{lan_dns}#DIRECT"] if lan_dns else ["system"]
+    for dom in intranet_domains:
+        key = f"+.{dom}"
+        rule = f"DOMAIN-SUFFIX,{dom},DIRECT"
+        if is_export:
+            assert rule not in profile["rules"], (path, rule)
+            assert key not in fake_ip_filter, (path, key)
+            assert key not in policy, (path, key)
+            assert key not in skip_domain, (path, key)
+        else:
+            assert rule in profile["rules"], (path, rule)
+            assert key in fake_ip_filter, (path, key)
+            assert policy.get(key) == expected_intranet_dns, (path, key, policy.get(key))
+            assert key in skip_domain, (path, key)
+    if is_export and lan_dns:
+        assert lan_dns not in str(dns), (path, lan_dns)
 
     ai = (
         "geosite:google", "geosite:youtube", "geosite:google-cn", "geosite:googlefcm",
@@ -57,9 +76,12 @@ def check_dns(profile, path, chain, safe_direct):
         assert policy[key] == via("Claude" if chain else "AI"), (path, key)
 
 
-def check_profile(path, ads, chain, *, safe_direct=False):
+def check_profile(path, ads, chain, *, safe_direct=False, intranet_domains=(), lan_dns="", is_export=False):
     profile = read_yaml(path)
-    check_dns(profile, path, chain, safe_direct)
+    check_dns(
+        profile, path, chain, safe_direct,
+        intranet_domains=intranet_domains, lan_dns=lan_dns, is_export=is_export,
+    )
 
     providers = profile["rule-providers"]
     assert "loyal-private" in providers, path
@@ -81,8 +103,11 @@ def check_profile(path, ads, chain, *, safe_direct=False):
     return groups
 
 
-def check_export(directory, ads, chain):
-    groups = check_profile(directory / "ClashMi-Mobile.yaml", ads, chain)
+def check_export(directory, ads, chain, *, intranet_domains=(), lan_dns=""):
+    groups = check_profile(
+        directory / "ClashMi-Mobile.yaml", ads, chain,
+        intranet_domains=intranet_domains, lan_dns=lan_dns, is_export=True,
+    )
     allowed = {name.removeprefix(PREFIX) for name in groups["AI"] if name.startswith(PREFIX)}
     assert allowed == {ALLOWED}, allowed
     assert PREFIX + "日本 01" in groups["其他"], "missing negative control"
@@ -109,13 +134,16 @@ def main():
     parser.add_argument("--chain", action="store_true")
     parser.add_argument("--ads", action="store_true")
     parser.add_argument("--export", type=Path)
+    parser.add_argument("--intranet-domains", default="")
+    parser.add_argument("--lan-dns", default="")
     args = parser.parse_args()
+    intranet = tuple(d.strip().lower().lstrip("+*.") for d in re.split(r"[,;\s]+", args.intranet_domains) if d.strip())
     index = read_yaml(args.sandbox / "profiles.yaml")
     profiles = {i["name"]: args.sandbox / "profiles" / i["file"] for i in index["items"]}
-    check_profile(profiles["组合配置"], args.ads, args.chain)
-    check_profile(profiles["安全直连"], args.ads, False, safe_direct=True)
+    check_profile(profiles["组合配置"], args.ads, args.chain, intranet_domains=intranet, lan_dns=args.lan_dns)
+    check_profile(profiles["安全直连"], args.ads, False, safe_direct=True, intranet_domains=intranet, lan_dns=args.lan_dns)
     if args.export:
-        check_export(args.export, args.ads, args.chain)
+        check_export(args.export, args.ads, args.chain, intranet_domains=intranet, lan_dns=args.lan_dns)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 umask 077
 DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
 SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
-DEFAULT_IF='' CLASH_IF='' LAN_DNS='' CLASH_DIR='' MIHOMO=''
+DEFAULT_IF='' CLASH_IF='' LAN_DNS='' INTRANET_DOMAINS='' CLASH_DIR='' MIHOMO=''
+INTRANET_LIST=()
 CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE=''
 SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
 
@@ -20,7 +21,7 @@ while (( $# )); do
         --restart-clash) RESTART_CLASH=1 FULL_SETUP_SET=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
+        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
             if (( ! has_val )); then
                 (( $# >= 2 )) || { echo "参数 $opt 后面要跟一个值" >&2; exit 2; }
                 val=$2; shift
@@ -34,6 +35,7 @@ while (( $# )); do
                 --default-if|--wired) DEFAULT_IF=$val FULL_SETUP_SET=1 ;;   # --wired / --wifi / --gateway 是兼容旧写法
                 --clash-if|--wifi) CLASH_IF=$val FULL_SETUP_SET=1 ;;
                 --lan-dns|--gateway) LAN_DNS=$val FULL_SETUP_SET=1 ;;
+                --intranet-domains) INTRANET_DOMAINS=$val FULL_SETUP_SET=1 ;;
                 --chain-nodes) CHAIN_NODES=$val CHAIN_NODES_SET=1 FULL_SETUP_SET=1 ;;
                 --claude-group) CLAUDE_GROUP=$val FULL_SETUP_SET=1 ;;
                 --export-mobile) EXPORT_MOBILE=$val ;;
@@ -74,6 +76,39 @@ unquote() { local s; s=$(trim "$1"); s=${s#\'}; s=${s%\'}; s=${s#\"}; s=${s%\"};
 join_by() { local sep=$1 out=''; shift; (( $# )) || return 0; out=$1; shift; local x; for x in "$@"; do out="${out}${sep}${x}"; done; printf '%s' "$out"; }
 count_lines() { grep -c ''; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+is_valid_ipv4() {
+    local ip=$1 a b c d extra
+    [[ $ip =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -r a b c d extra <<< "$ip"
+    [[ -z ${extra:-} ]] || return 1
+    [[ $a != 0[0-9]* && $b != 0[0-9]* && $c != 0[0-9]* && $d != 0[0-9]* ]] || return 1
+    (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
+}
+resolve_intranet_domains() {
+    INTRANET_LIST=()
+    [[ -n $INTRANET_DOMAINS ]] || return 0
+    local normalized tok dom existing dup
+    local re_dom='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'
+    normalized=$(printf '%s\n' "$INTRANET_DOMAINS" | tr ',;\r\t ' '\n\n\n\n\n')
+    while IFS= read -r tok; do
+        tok=$(trim "$tok")
+        [[ -n $tok ]] || continue
+        dom=$(lower "$tok")
+        dom=${dom#+}
+        dom=${dom#\*}
+        dom=${dom#.}
+        (( ${#dom} <= 253 )) && [[ $dom =~ $re_dom ]] || die "内网域名「${tok}」格式无效：请填写标准多级域名（如 example.edu.cn）。"
+        dup=0
+        if (( ${#INTRANET_LIST[@]} )); then
+            for existing in "${INTRANET_LIST[@]}"; do
+                [[ $existing == "$dom" ]] && { dup=1; break; }
+            done
+        fi
+        (( dup )) || INTRANET_LIST+=("$dom")
+    done <<< "$normalized"
+}
+if [[ -n $LAN_DNS ]]; then is_valid_ipv4 "$LAN_DNS" || die "局域网 DNS「${LAN_DNS}」不是合法的 IPv4 地址。"; fi
+resolve_intranet_domains
 
 # 结果放在 REPLY_VAL；读不到输入（EOF）时返回 1 并用默认值
 ask() {
@@ -897,6 +932,8 @@ build_and_validate_profiles() {
         private_dns="$(yq "${LAN_DNS}#直连")"
     elif [[ $DUAL_EXIT == all ]]; then
         private_dns="$(yq "$LAN_DNS")"
+    elif [[ -n $LAN_DNS ]]; then
+        private_dns="$(yq "$LAN_DNS")"
     else
         private_dns="'system'"
     fi
@@ -921,6 +958,25 @@ build_and_validate_profiles() {
         printf -v game_group "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。\n  - name: 游戏防串流\n    type: select\n    proxies: [REJECT, %s]\n" "$direct_target"
         printf -v game_rules "  # 海外游戏防串流：加速器漏钩或忘开时拦下非国内/局域网的海外 MC / Hypixel 连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。\n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流\n  - DST-PORT,25565,游戏防串流\n"
     fi
+    local intranet_rules='' intranet_fake_ip='' intranet_dns_policy='' intranet_sniffer_skip=''
+    if (( ${#INTRANET_LIST[@]} )); then
+        local intranet_dns="'system'" d
+        [[ -n $LAN_DNS ]] && intranet_dns="$(yq "${LAN_DNS}#DIRECT")"
+        intranet_rules=$'  # setup-clash-ai: intranet-begin\n  # 企业 / 校园网内外网分离域名：走系统路由表 DIRECT（避免命中绑定单网卡的直连组）\n'
+        intranet_fake_ip=$'\n    # setup-clash-ai: intranet-begin'
+        intranet_dns_policy=$'    # setup-clash-ai: intranet-begin\n'
+        intranet_sniffer_skip=$'\n    # setup-clash-ai: intranet-begin'
+        for d in "${INTRANET_LIST[@]}"; do
+            intranet_rules+="  - DOMAIN-SUFFIX,${d},DIRECT"$'\n'
+            intranet_fake_ip+=$'\n'"    - '+.${d}'"
+            intranet_dns_policy+="    '+.${d}': [${intranet_dns}]"$'\n'
+            intranet_sniffer_skip+=$'\n'"    - '+.${d}'"
+        done
+        intranet_rules+=$'  # setup-clash-ai: intranet-end\n'
+        intranet_fake_ip+=$'\n    # setup-clash-ai: intranet-end'
+        intranet_dns_policy+=$'    # setup-clash-ai: intranet-end\n'
+        intranet_sniffer_skip+=$'\n    # setup-clash-ai: intranet-end'
+    fi
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{TOP_PROXIES}}' "$top_proxies"; PROFILE_TEXT=$REPLY_STR
@@ -936,9 +992,13 @@ build_and_validate_profiles() {
     replace_tok "$PROFILE_TEXT" '{{CLAUDE_TARGET}}' "$claude_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_TARGET}}' "$direct_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{GAME_RULES}}' "$game_rules"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PROXY_DNS}}' "$proxy_dns"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_DNS}}' "$direct_dns"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_DNS_POLICY}}' "$intranet_dns_policy"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PRIVATE_DNS}}' "$private_dns"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{INTRANET_SNIFFER_SKIP}}' "$intranet_sniffer_skip"; PROFILE_TEXT=$REPLY_STR
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     local safe_proxies='' safe_group='' safe_target='DIRECT' safe_rule_proxy=''
@@ -952,6 +1012,8 @@ build_and_validate_profiles() {
         safe_rule_proxy=$'\n    proxy: 直连'
         safe_dns="['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
         safe_private_dns="$(yq "${LAN_DNS}#直连")"
+    elif [[ -n $LAN_DNS ]]; then
+        safe_private_dns="$(yq "$LAN_DNS")"
     fi
     expand_shared "$SAFE_TEMPLATE"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PROXIES}}' "$safe_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
@@ -959,8 +1021,12 @@ build_and_validate_profiles() {
     replace_tok "$SAFE_PROFILE_TEXT" '{{AD_PROXIES}}' "$ad_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_TARGET}}' "$safe_target"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_RULE_PROXY}}' "$safe_rule_proxy"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_DNS}}' "$safe_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_DNS_POLICY}}' "$intranet_dns_policy"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PRIVATE_DNS}}' "$safe_private_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_SNIFFER_SKIP}}' "$intranet_sniffer_skip"; SAFE_PROFILE_TEXT=$REPLY_STR
 
     if [[ $ADBLOCK != on ]]; then
         PROFILE_TEXT=$(without_adblock <<< "$PROFILE_TEXT") || die '移除广告规则失败。'

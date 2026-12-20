@@ -15,6 +15,7 @@
   其他参数：
     -ChainNodes    链式代理（dialer-proxy）独享落地节点：填分享链接（vmess/vless/trojan/ss/hy2/socks5，多个用逗号隔开）、节点文件路径，或 keep（保留已有链式节点）
     -ClaudeGroup   auto|on|off：配了链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启，Claude 全系仅走该落地 IP）
+    -IntranetDomains 企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 -LanDns）
     -ExportMobile  导出手机端配置到指定目录（生成 ClashMi-Mobile.yaml、Shadowrocket-AI.conf，有链式节点时附带 Shadowrocket-ChainNodes.txt）
     -GameAccel     兼容雷神 / UU 等内核驱动网游加速器：将 TUN strict-route 设为 false（消除 WFP 抢流导致的 Permission denied: getsockopt），并启用「游戏防串流」策略组防漏钩掉进共享机场节点被封号
     -RestartClash  由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
@@ -41,7 +42,8 @@ param(
     [ValidateSet('no', 'all', 'split', 'yes')][string]$DualExit,   # yes 是旧写法，等于 all
     [Alias('WiredAdapter')][string]$DefaultAdapter,              # 默认出口：关 TUN 时一切走它；split 时直连也走它
     [Alias('WifiAdapter')][string]$ClashAdapter,                 # Clash 出口：all 时开 TUN 一切走它；split 时只有节点连接走它
-    [Alias('HotspotGateway')][string]$LanDns,                    # 双出口时，局域网域名用的 DNS
+    [Alias('HotspotGateway')][string]$LanDns,                    # 局域网 / 内网域名用的 DNS（双出口必填，单出口配合 -IntranetDomains 可选）
+    [string]$IntranetDomains,                                    # 企业 / 校园网内外网分离域名（多个用逗号或空格隔开）
     [string]$ChainNodes,                                         # 链式代理落地节点：分享链接、文件路径或 keep
     [ValidateSet('auto', 'on', 'off')][string]$ClaudeGroup = 'auto', # 是否为链式落地节点单独建立 Claude 锁死组
     [string]$ExportMobile,                                       # 导出手机端 Clash Mi 与 Shadowrocket 配置到该目录
@@ -1189,7 +1191,10 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     $cleanRules = New-Object System.Collections.Generic.List[string]
     $ruleSetTargetMap = @{}
     if ($sections.ContainsKey('rules')) {
+        $inIntranet = $false
         foreach ($l in $sections['rules']) {
+            if ($l -match '^\s*#\s*setup-clash-ai:\s*intranet-begin\b') { $inIntranet = $true; continue }
+            if ($inIntranet) { if ($l -match '^\s*#\s*setup-clash-ai:\s*intranet-end\b') { $inIntranet = $false }; continue }
             if ($l -match '^\s*-\s*PROCESS-NAME,') { continue }
             if ($l -match ',(Minecraft兜底|游戏防串流)(\s|,|$)') { continue }
             if ($l -match '^\s*-\s*IP-ASN,') { continue }
@@ -1202,7 +1207,10 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
 
     $cleanDns = New-Object System.Collections.Generic.List[string]
     if ($sections.ContainsKey('dns')) {
+        $inIntranet = $false
         foreach ($l in $sections['dns']) {
+            if ($l -match '^\s*#\s*setup-clash-ai:\s*intranet-begin\b') { $inIntranet = $true; continue }
+            if ($inIntranet) { if ($l -match '^\s*#\s*setup-clash-ai:\s*intranet-end\b') { $inIntranet = $false }; continue }
             if ($l -match '^\s*listen:\s*') { continue }
             $dl = $l.Replace('#直连-备用', '').Replace('#直连', '')
             if ($migrateDns -and $dl -match '^\s*# DNS 规则表第 4 条：') { continue }
@@ -1215,7 +1223,16 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
         }
     }
 
-    $snifferBlock = if ($sections.ContainsKey('sniffer')) { "sniffer:`n" + ($sections['sniffer'] -join "`n") } else { $SharedRulesAndDns.Sniffer.TrimEnd() }
+    $cleanSniffer = New-Object System.Collections.Generic.List[string]
+    if ($sections.ContainsKey('sniffer')) {
+        $inIntranet = $false
+        foreach ($l in $sections['sniffer']) {
+            if ($l -match '^\s*#\s*setup-clash-ai:\s*intranet-begin\b') { $inIntranet = $true; continue }
+            if ($inIntranet) { if ($l -match '^\s*#\s*setup-clash-ai:\s*intranet-end\b') { $inIntranet = $false }; continue }
+            $cleanSniffer.Add($l)
+        }
+    }
+    $snifferBlock = if ($cleanSniffer.Count -gt 0) { "sniffer:`n" + ($cleanSniffer -join "`n") } else { $SharedRulesAndDns.Sniffer.TrimEnd() }
 
     $clashMiText = @(
         '# Clash Mi / FlClash / Mihomo 移动端专用配置（由 Setup-ClashAI.ps1 从桌面端「组合配置」自动导出）'
@@ -1737,6 +1754,34 @@ foreach ($n in 'private', 'reject', 'proxy', 'direct', 'lancidr', 'cncidr', 'tel
     $RuleSets += @{ File = "loyal-$n.yaml"; Raw = "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/$n.txt"; Cdn = "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/$n.txt" }
 }
 
+function Test-IPv4([string]$ip) {
+    if ($ip -notmatch '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$') { return $false }
+    for ($i = 1; $i -le 4; $i++) {
+        $part = $Matches[$i]
+        if ($part.Length -gt 1 -and $part.StartsWith('0')) { return $false }
+        if ([int]$part -gt 255) { return $false }
+    }
+    return $true
+}
+function Resolve-IntranetDomains([string]$spec) {
+    $list = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($spec)) { return $list.ToArray() }
+    $seen = @{}
+    foreach ($rawTok in ($spec -split '[,;\s]+')) {
+        $tok = $rawTok.Trim()
+        if (-not $tok) { continue }
+        $dom = $tok.ToLowerInvariant() -replace '^(?:\+\.|\*\.|\.)', ''
+        if ($dom.Length -gt 253 -or $dom -notmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$') {
+            throw "内网域名「$tok」格式无效：请填写标准多级域名（如 example.edu.cn）。"
+        }
+        if (-not $seen.ContainsKey($dom)) {
+            $seen[$dom] = $true
+            $list.Add($dom)
+        }
+    }
+    return $list.ToArray()
+}
+
 # ───────────── 主流程 ─────────────
 try {
     if (-not (Test-Path (Join-Path $VergeDir 'profiles.yaml'))) {
@@ -1750,11 +1795,13 @@ try {
         if ($ExportMobile) { Invoke-ExportMobile $ExportMobile }
         Pause-End; return
     }
-    $setupBound = @('DryRun', 'Subscriptions', 'AiKeywords', 'TimeZone', 'AdBlock', 'DualExit', 'DefaultAdapter', 'ClashAdapter', 'LanDns', 'ChainNodes', 'GameAccel', 'RestartClash', 'SkipSystem') | Where-Object { $PSBoundParameters.ContainsKey($_) }
+    $setupBound = @('DryRun', 'Subscriptions', 'AiKeywords', 'TimeZone', 'AdBlock', 'DualExit', 'DefaultAdapter', 'ClashAdapter', 'LanDns', 'IntranetDomains', 'ChainNodes', 'GameAccel', 'RestartClash', 'SkipSystem') | Where-Object { $PSBoundParameters.ContainsKey($_) }
     if ($ExportMobile -and $setupBound.Count -eq 0) {
         Invoke-ExportMobile $ExportMobile
         Pause-End; return
     }
+    if ($LanDns -and -not (Test-IPv4 $LanDns)) { throw "局域网 DNS「$LanDns」不是合法的 IPv4 地址。" }
+    $intranetList = @(Resolve-IntranetDomains $IntranetDomains)
     if (-not $DryRun -and -not $SkipSystem -and -not (Test-Admin)) { throw '请用管理员 PowerShell 运行（改时区、对时、网卡设置需要管理员）；只想预览就加 -DryRun。' }
 
     Say '=== Clash Verge 分流配置：安全连接 AI、合理分流、安全连接代理 ===' 'Cyan'
@@ -1864,7 +1911,7 @@ try {
             if (-not $found) { $found = (Get-NetIPConfiguration -InterfaceAlias $lanIf -ErrorAction SilentlyContinue).IPv4DefaultGateway.NextHop | Select-Object -First 1 }
             $LanDns = if ($found) { Ask "局域网域名用的 DNS（从「$lanIf」读到的，回车确认）" $found } else { Ask "没读到「$lanIf」的 DNS。运行 ipconfig /all，把「$lanIf」那一项的「DNS 服务器」填在这里" '' }
         }
-        if ($LanDns -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { throw "局域网 DNS「$LanDns」不是 IPv4 地址。" }
+        if (-not (Test-IPv4 $LanDns)) { throw "局域网 DNS「$LanDns」不是合法的 IPv4 地址。" }
     }
 
     # 6. 链式代理（dialer-proxy）独享落地节点与 Claude 专属隔离组
@@ -1910,6 +1957,9 @@ try {
     if ($resolvedChains.Count -gt 0) {
         Say ("  链式代理：{0}（经「链式前置」中转；独立 Claude 锁死组：{1}）" -f (($resolvedChains | ForEach-Object Name) -join '、'), $(if ($enableClaudeGroup) { '开启' } else { '关闭，并入 AI 组' }))
     }
+    if ($intranetList.Count -gt 0) {
+        Say ("  内网分离域名：{0}（DNS：{1}）" -f ($intranetList -join '、'), $(if ($LanDns) { $LanDns } else { 'system' }))
+    }
     if ($SkipSystem) { Say '  系统设置：按 -SkipSystem 不动' }
     else { Say '  系统设置：设时区与对时，并关闭物理网卡的 IPv6（防绕过 Clash 泄露与超时卡顿）' }
     if (-not $DryRun -and -not $Yes) {
@@ -1947,7 +1997,7 @@ try {
         $directTarget = 'DIRECT'
         $proxyDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $directDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
-        $privateDns = "'system'"
+        $privateDns = if ($LanDns) { "$(YQ $LanDns)" } else { "'system'" }
     }
     $chainProxyItems = if ($resolvedChains.Count -gt 0) { (($resolvedChains | ForEach-Object Yaml) -join "`n") + "`n" } else { '' }
     if ($splitProxyItems -or $chainProxyItems) {
@@ -1980,10 +2030,28 @@ try {
         $gameGroup = ''
         $gameRules = ''
     }
+    $intranetRules = ''; $intranetFakeIp = ''; $intranetDnsPolicy = ''; $intranetSnifferSkip = ''
+    if ($intranetList.Count -gt 0) {
+        $intranetDns = if ($LanDns) { "$(YQ "$LanDns#DIRECT")" } else { "'system'" }
+        $intranetRules = "  # setup-clash-ai: intranet-begin`n  # 企业 / 校园网内外网分离域名：走系统路由表 DIRECT（避免命中绑定单网卡的直连组）`n"
+        $intranetFakeIp = "`n    # setup-clash-ai: intranet-begin"
+        $intranetDnsPolicy = "    # setup-clash-ai: intranet-begin`n"
+        $intranetSnifferSkip = "`n    # setup-clash-ai: intranet-begin"
+        foreach ($d in $intranetList) {
+            $intranetRules += "  - DOMAIN-SUFFIX,$d,DIRECT`n"
+            $intranetFakeIp += "`n    - '+.$d'"
+            $intranetDnsPolicy += "    '+.$d': [$intranetDns]`n"
+            $intranetSnifferSkip += "`n    - '+.$d'"
+        }
+        $intranetRules += "  # setup-clash-ai: intranet-end`n"
+        $intranetFakeIp += "`n    # setup-clash-ai: intranet-end"
+        $intranetDnsPolicy += "    # setup-clash-ai: intranet-end`n"
+        $intranetSnifferSkip += "`n    # setup-clash-ai: intranet-end"
+    }
     function Expand-Shared([string]$t) {
         return $t.Replace('{{SHARED_CLAUDE_CORE}}', $SharedRulesAndDns.ClaudeCore.TrimEnd()).Replace('{{SHARED_AI_CORE}}', $SharedRulesAndDns.AiCore.TrimEnd()).Replace('{{SHARED_AI_EXCLUDE}}', $SharedRulesAndDns.AiExclude.TrimEnd()).Replace('{{SHARED_FAKE_IP_FILTER}}', $SharedRulesAndDns.FakeIpFilter.TrimEnd()).Replace('{{SHARED_SNIFFER}}', $SharedRulesAndDns.Sniffer.TrimEnd())
     }
-    $profileText = (Expand-Shared $Template).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{GAME_RULES}}', $gameRules).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{PRIVATE_DNS}}', $privateDns) + "`n"
+    $profileText = (Expand-Shared $Template).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{GAME_RULES}}', $gameRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{PRIVATE_DNS}}', $privateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip) + "`n"
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     if ($DualExit -ne 'no') {
@@ -1999,9 +2067,9 @@ try {
         $safeTarget = 'DIRECT'
         $safeRuleProxy = ''
         $safeDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
-        $safePrivateDns = "'system'"
+        $safePrivateDns = if ($LanDns) { "$(YQ $LanDns)" } else { "'system'" }
     }
-    $safeProfileText = (Expand-Shared $SafeTemplate).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns) + "`n"
+    $safeProfileText = (Expand-Shared $SafeTemplate).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip) + "`n"
 
     if ($AdBlock -ne 'on') {
         function Remove-AdBlockRules([string]$t) {

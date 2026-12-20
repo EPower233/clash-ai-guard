@@ -86,6 +86,7 @@ flowchart LR
 
 其他参数：
 - `-ExportMobile <目录>` / `--export-mobile <目录>`：从「组合配置」一键导出手机端 `ClashMi-Mobile.yaml` 与 `Shadowrocket-AI.conf`（有链式落地节点时同步导出 `Shadowrocket-ChainNodes.txt`）；可单独运行（无需管理员 / `sudo`，也不用退出 Clash Verge），也可与 `-UpdateNodes` 或完整安装搭配使用。
+- `-IntranetDomains <域名列表>` / `--intranet-domains <域名列表>`：为企业 / 校园网内外网分离域名（多个用逗号隔开，如 `example.edu.cn,corp.internal`）自动联动写入直连规则（`DIRECT`，走系统路由表不硬绑单网卡）、`fake-ip-filter`、`sniffer.skip-domain` 与内网 `nameserver-policy`（可单网卡配合 `-LanDns` / `--lan-dns` 指定内网 DNS，否则用 `system`），同时作用于「组合配置」与「安全直连」，导出手机端配置时自动剥离。
 - `-GameAccel` / `--game-accel` 用于排查网游加速器兼容问题。它启用「游戏防串流」组并关闭 TUN 的 `strict-route`，会减弱路由隔离，尤其要复查多网卡 DNS。日常使用建议保留严格路由。
 - `-UpdateNodes` / `--update-nodes`：在 Clash Verge 更新机场订阅后，原地刷新「组合配置」里的内联节点（不需要管理员 / `sudo`，也不用重答问题）。
 - `-Yes` / `--yes`：执行前不再确认。
@@ -286,7 +287,7 @@ bash setup-clash-ai.sh --export-mobile ~/mobile-export
 | 换了 Wi-Fi、手机热点或 USB 网络共享 | 检查活动网卡和 IPv6。Linux 新连接不会由本版安装器自动处理。网卡名或活动 UUID 变化时重新核对绑定 |
 | 机场改名或移除节点 | 核对实际策略组选择，必要时手动选回 `REJECT`，同步节点并检查筛选规则 |
 | 更换 AI 节点 | 核实所选节点及相关 DNS、验证服务的策略链是否符合预期 |
-| 某个程序在 TUN 下连不上，或者企业/校园网纯内网域名打不开 | 若它必须拿真实 IP（或内网专有域名在公共 DNS 查不到），把域名加进 `fake-ip-filter`（内网域名同步在 `nameserver-policy` 指定内网 DNS）。**注意**：若加进 `fake-ip-filter` 的是纯内网非 `.cn` 域名（如 `.org` 内网站），因配置开启了嗅探 `override-destination: true` 会把内网 IP 还原回域名、从而跳过 `no-resolve` 局域网网段规则误走境外代理，请同步在 `rules` 里加一条 `DOMAIN-SUFFIX,内网域名,DIRECT`（或放入 `sniffer.skip-domain`） |
+| 某个程序在 TUN 下连不上，或者企业/校园网纯内网域名打不开 | 企业/校园网内外网分离域名可直接传 `-IntranetDomains 'example.edu.cn'`（macOS/Linux 用 `--intranet-domains`），配合 `-LanDns` / `--lan-dns` 由脚本一键联动写入 `rules`（`DIRECT`）、`fake-ip-filter`、`sniffer.skip-domain` 和 `nameserver-policy`。若手动修改，请确保四处同步（尤其是纯内网非 `.cn` 域名，若只加 `fake-ip-filter` 而不放进 `rules`/`sniffer.skip-domain`，嗅探 `override-destination: true` 会把内网 IP 还原回域名并误走代理） |
 | 切换「其他」、AI 或 Claude 节点后仍看到旧解析结果 | 检查 DNS 缓存和已有连接，必要时重新激活配置 |
 | 广告拦截影响网页 | 已生成广告组时，切到 `PASS` 可临时关闭。完整重建时选择 `off` 可省去广告组和列表 |
 | Gemini 无法打开或地区不符 | 核对规则模式、TUN、AI 选择、策略链和浏览器定位权限。离线验证无法确定服务方认定的地区 |

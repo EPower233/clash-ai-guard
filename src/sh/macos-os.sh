@@ -275,8 +275,7 @@ main() {
             else ask "没读到「${lan_if}」的 DNS。运行 ipconfig getpacket ${lan_if}，把 domain_name_server 那一项填在这里" ''; fi
             LAN_DNS=$REPLY_VAL
         fi
-        local re_ip='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-        [[ $LAN_DNS =~ $re_ip ]] || die "局域网 DNS「${LAN_DNS}」不是 IPv4 地址。"
+        is_valid_ipv4 "$LAN_DNS" || die "局域网 DNS「${LAN_DNS}」不是合法的 IPv4 地址。"
     fi
 
     # 6. 链式代理与独立 Claude 组
@@ -302,6 +301,9 @@ main() {
     say "  时区：${TIMEZONE}；广告拦截默认：${ADBLOCK}；双出口：$dual_text"
     if [[ -n $CHAIN_NAMES_PLAIN ]]; then
         say "  链式代理：${CHAIN_NAMES_PLAIN}（经「链式前置」中转；独立 Claude 锁死组：$( (( ENABLE_CLAUDE_GROUP )) && echo 开启 || echo '关闭，并入 AI 组' )）"
+    fi
+    if (( ${#INTRANET_LIST[@]} )); then
+        say "  内网分离域名：$(join_by '、' "${INTRANET_LIST[@]}")（DNS：${LAN_DNS:-system}）"
     fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
     else
