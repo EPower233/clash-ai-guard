@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh —— 从 src/ 单一信源组装根目录下的 5 个独立单文件产物，并校验同步状态、编码、换行符与语法。
+# build.sh —— 从 src/ 组装根目录下的 5 个单文件产物，并校验同步状态、编码、换行符与语法。
 #
 # 用法：
 #   bash build.sh          重新生成根目录下的 5 个单文件产物并运行自检
@@ -19,6 +19,7 @@ elif [[ -n ${1:-} ]]; then
 fi
 
 read_clean() {
+    [[ -f $2 && -r $2 && -s $2 ]] || { echo "Missing or empty build source: $2" >&2; return 1; }
     local _raw=''
     IFS= read -r -d '' _raw < "$2" || true
     _raw=${_raw#$'\xef\xbb\xbf'}
@@ -54,7 +55,7 @@ build_all() {
   # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，并可单独建 Claude 锁死组（含 REJECT 防漏）
   # - name: Claude
   #   type: select
-  #   proxies: [自建落地, REJECT]
+  #   proxies: [REJECT, 自建落地]
   # - name: 链式前置
   #   type: select
   #   proxies: [REJECT]
@@ -68,12 +69,12 @@ EOF
   #   proxies: [REJECT, DIRECT]
 EOF
     IFS= read -r -d '' manual_game_rules <<'EOF' || true
-  # # （可选）配合上方「游戏防串流」组使用：拦下漏钩的 Minecraft / Hypixel 联机连接（保留 80/443 正常浏览官网论坛）
-  # - DST-PORT,25565,游戏防串流
+  # # （可选）配合上方「游戏防串流」组使用：拦下漏钩的海外 Minecraft / Hypixel 联机连接（国内/局域网服已在上方直连放行；保留 80/443 正常浏览官网论坛）
   # - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流
+  # - DST-PORT,25565,游戏防串流
 EOF
     IFS= read -r -d '' manual_comb_hdr <<'EOF' || true
-# 组合配置模板：订阅只当节点来源；三层 DNS / AI / 其他 各选各的节点。
+# 组合配置模板。订阅只提供节点，代理侧的 DNS 查询跟随对应策略组。
 # 端口和 TUN 由 Clash Verge 的基础设置提供，这里不写。尖括号 <…> 是要替换的地方。
 # 注意：Clash Verge Rev 2.5.10+ 的服务模式运行在隔离沙盒目录中，拦截本地 type: file 路径；推荐直接用脚本自动内联节点（type: inline），或在此处将订阅的 proxies 粘贴到 payload 下。
 EOF
@@ -82,7 +83,7 @@ EOF
     IFS= read -r -d '' manual_comb_prov <<'EOF' || true
 # （可选进阶）自建 VPS / 独享静态住宅落地 + 链式代理（dialer-proxy）：
 # 自建或静态住宅节点直连回国晚高峰易卡顿（如卡 assets-proxy.anthropic.com）时，可挂 dialer-proxy 借机场节点中转，目标网站看到的最终出口仍是这台独享落地 IP。
-# 用法：取消下方 proxies 段与 proxy-groups 中「链式前置」的注释，把「自建落地」放进 AI 组的 proxies（或单独建一个 Claude: [自建落地, REJECT] 组并把 anthropic 相关规则指向它）。
+# 用法：取消下方 proxies 段与 proxy-groups 中「链式前置」的注释，把「自建落地」放进 AI 组的 proxies（或单独建一个 Claude: [REJECT, 自建落地] 组并把 anthropic 相关规则指向它）。
 # 日后运行脚本加 -UpdateNodes / --update-nodes 原地刷新机场订阅节点时，不会覆盖你自己加的 proxies、链式前置组与自定义分流组。
 # proxies:
 #   - name: 自建落地
@@ -142,7 +143,7 @@ EOF
     replace_tok "$comb_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{PROXY_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{DIRECT_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
-    replace_tok "$comb_manual" '{{PRIVATE_DNS}}' "'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{PRIVATE_DNS}}' "'system'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_SNIFFER}}' "$sniffer"; comb_manual=$REPLY_STR
     printf '%s\n' "$comb_manual" > "$out_dir/Combined-Profile.template.yaml"
 
@@ -167,14 +168,14 @@ EOF
     replace_tok "$safe_manual" '{{SAFE_RULE_PROXY}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; safe_manual=$REPLY_STR
-    replace_tok "$safe_manual" '{{SAFE_PRIVATE_DNS}}' "'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{SAFE_PRIVATE_DNS}}' "'system'"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_SNIFFER}}' "$sniffer"; safe_manual=$REPLY_STR
     printf '%s\n' "$safe_manual" > "$out_dir/Safe-Direct.template.yaml"
 
     # 准备脚本内嵌的组合模板与安全直连模板函数
     make_script_templates() {
         local gen_name=$1 hdr s_hdr
-        hdr="# 组合配置（由 ${gen_name} 生成）：订阅只当节点来源；三层 DNS / AI / 其他 各选各的节点。"$'\n'"# 端口和 TUN 由 Clash Verge 的基础设置提供，这里不写。"
+        hdr="# 组合配置（由 ${gen_name} 生成）。订阅只提供节点，代理侧的 DNS 查询跟随对应策略组。"$'\n'"# 端口和 TUN 由 Clash Verge 的基础设置提供，这里不写。"
         replace_tok "$combined_tmpl" '{{BUILD_COMBINED_HEADER}}' "$hdr"; SCRIPT_COMB=$REPLY_STR
         replace_tok "$SCRIPT_COMB" '{{BUILD_COMBINED_PROVIDERS}}' $'{{TOP_PROXIES}}proxy-providers:\n{{PROVIDERS}}'; SCRIPT_COMB=$REPLY_STR
 
@@ -352,8 +353,8 @@ run_validations() {
     # 3. macOS Bash 3.2 兼容性扫描（剥离 YAML / PERL here-doc 后扫描禁止出现的 Bash 4+ 语法与 GNU 专属参数）
     local stripped
     stripped=$(awk '
-        /^IFS= read -r -d \x27\x27 .* <<\x27YAML\x27/ { skip="YAML"; next }
-        /^IFS= read -r -d \x27\x27 .* <<\x27PERL\x27/ { skip="PERL"; next }
+        /^IFS= read -r -d \047\047 .* <<\047YAML\047/ { skip="YAML"; next }
+        /^IFS= read -r -d \047\047 .* <<\047PERL\047/ { skip="PERL"; next }
         skip != "" && $0 == skip { skip=""; next }
         skip == "" { print NR ":" $0 }
     ' "$target_dir/setup-clash-ai-macos.sh")
@@ -361,7 +362,7 @@ run_validations() {
     local -a bad_patterns=(
         'local -n|declare -n|typeset -n'
         'declare -A|local -A'
-        '\b(mapfile|readarray)\b'
+        '(^|[^[:alnum:]_])(mapfile|readarray)([^[:alnum:]_]|$)'
         '\$\{[A-Za-z_][A-Za-z0-9_]*,,'
         '\$\{[A-Za-z_][A-Za-z0-9_]*\^\^'
         '\|&|&>>'

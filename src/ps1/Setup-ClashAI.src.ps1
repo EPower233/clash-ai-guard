@@ -27,7 +27,7 @@
   会改什么：Clash Verge 的 config.yaml / verge.yaml / profiles.yaml / 全局扩展覆写配置，新增「组合配置」与「安全直连」，
   系统时区与自动对时，并关闭物理网卡的 IPv6（防 IPv6 流量绕过 Clash 导致卡顿和泄露）；选了双出口时再改两块网卡的跃点数。
   改之前全部备份到 Clash Verge 配置目录下的 setup-backup-时间 目录。
-  不会做：禁用任何网卡、改订阅链接、替你选 AI 节点。
+  仅在默认配置目录执行明确的系统设置。自定义目录跳过系统级改动；-Verify 仅作本地检查。
 #>
 [CmdletBinding()]
 param(
@@ -195,15 +195,17 @@ function Invoke-ReopenClash {
     Say '没能重新打开 Clash Verge，请手动打开它。' 'Yellow'
 }
 
-function Invoke-MihomoPipeGet([string]$pipeName, [string]$path, [string]$authHeader) {
+function Invoke-MihomoPipeGet([string]$pipeName, [string]$path) {
     $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
     try {
         $client.Connect(800)
-        $req = [System.Text.Encoding]::ASCII.GetBytes("GET $path HTTP/1.0`r`nHost: localhost`r`n${authHeader}`r`n")
+        $req = [System.Text.Encoding]::ASCII.GetBytes("GET $path HTTP/1.0`r`nHost: localhost`r`n`r`n")
         $client.Write($req, 0, $req.Length)
         $client.Flush()
         $sr = New-Object System.IO.StreamReader($client, [System.Text.Encoding]::UTF8)
-        $resp = $sr.ReadToEnd()
+        $read = $sr.ReadToEndAsync()
+        if (-not $read.Wait(1500)) { return $null }
+        $resp = $read.Result
         if ($resp -match '^HTTP/1\.[01] 200\b') {
             $parts = $resp -split "`r`n`r`n", 2
             if ($parts.Count -eq 2) { return $parts[1] }
@@ -218,41 +220,40 @@ function Get-MihomoGroupNow([string]$group) {
     $cfgFile = Join-Path $VergeDir 'config.yaml'
     if (-not (Test-Path -LiteralPath $cfgFile)) { return '' }
     $cfgText = Read-Text $cfgFile
-    $secret = if ($cfgText -match '(?m)^secret:\s*(.*)$') { $Matches[1].Trim().Trim("'").Trim('"') } else { '' }
-    $cfgPipe = if ($cfgText -match '(?m)^external-controller-pipe:\s*(.*)$') { $Matches[1].Trim().Trim("'").Trim('"') } else { '' }
-    $tcpCtrl = if ($cfgText -match '(?m)^external-controller:\s*(.*)$') { $Matches[1].Trim().Trim("'").Trim('"') } else { '' }
-
-    $allPipes = try { @([System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -match '\\verge-mihomo' } | ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' }) } catch { @() }
-    $cands = New-Object System.Collections.Generic.List[string]
-    if ($cfgPipe) {
-        $rawPipe = $cfgPipe -replace '^\\\\\.\\pipe\\', ''
-        if ($rawPipe -match '-(?<h>[0-9a-f]{16,})$') {
-            $suffix = '-' + $Matches.h
-            foreach ($p in $allPipes) { if ($p.EndsWith($suffix) -and -not $cands.Contains($p)) { $cands.Add($p) } }
-        }
-        if ($allPipes -contains $rawPipe -and -not $cands.Contains($rawPipe)) { $cands.Add($rawPipe) }
-    }
-    if (-not $ClashDir) {
-        foreach ($p in $allPipes) { if (-not $cands.Contains($p)) { $cands.Add($p) } }
-    }
-
-    $encPath = '/proxies/' + [uri]::EscapeDataString($group)
-    $body = $null
-    foreach ($pn in $cands) {
-        if ($secret) { $body = Invoke-MihomoPipeGet $pn $encPath "Authorization: Bearer $secret`r`n" }
-        if (-not $body) { $body = Invoke-MihomoPipeGet $pn $encPath '' }
-        if ($body) { break }
-    }
-    if (-not $body -and $tcpCtrl -and -not $ClashDir) {
-        $ca = @('-sf', '-m', '2')
-        if ($secret) { $ca += @('-H', "Authorization: Bearer $secret") }
-        $raw = (curl.exe @ca "http://$tcpCtrl$encPath" 2>$null) -join "`n"
-        if ($raw) { $body = $raw }
-    }
+    if ($cfgText -notmatch '(?m)^external-controller-pipe:[ \t]*([^\r\n]+)') { return '' }
+    $rawPipe = (Unquote-Yaml $Matches[1]) -replace '^\\\\\.\\pipe\\', ''
+    if ($rawPipe -notmatch '^verge-mihomo[\w.-]*-([0-9a-f]{16,})$') { return '' }
+    $suffix = '-' + $Matches[1]
+    try {
+        $pipes = @([IO.Directory]::GetFiles('\\.\pipe\') | ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' } |
+            Where-Object { $_ -match '^verge-mihomo[\w.-]+$' -and $_.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase) })
+    } catch { return '' }
+    # 拒绝多个模糊匹配，绝不向其他实例或 TCP 控制器传送密钥。
+    if ($pipes -contains $rawPipe) { $pipe = $rawPipe }
+    elseif ($pipes.Count -eq 1) { $pipe = $pipes[0] }
+    else { return '' }
+    $body = Invoke-MihomoPipeGet $pipe ('/proxies/' + [uri]::EscapeDataString($group))
     if ($body) {
         try { return [string](($body | ConvertFrom-Json).now) } catch {}
     }
     return ''
+}
+
+function Test-ProfileFileName([string]$file) {
+    return ($file -match '^[^\\/:*?"<>|\x00-\x1f]+(?:\.ya?ml|\.js)$' -and
+        $file -notmatch '^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)')
+}
+
+function Get-ProfileFilePath([string]$file) {
+    if (-not (Test-ProfileFileName $file) -or $file -notmatch '\.ya?ml$') { throw '配置文件名无效，拒绝访问。' }
+    $dir = Join-Path $VergeDir 'profiles'
+    $path = Join-Path $dir $file
+    foreach ($p in $dir, $path) {
+        if ((Test-Path -LiteralPath $p) -and ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '拒绝读取重定向的订阅目录或文件。'
+        }
+    }
+    return $path
 }
 
 # 订阅列表：Clash Verge 的 profiles.yaml 里的条目
@@ -272,109 +273,145 @@ function Get-Subscriptions {
         }
     }
     if ($cur) { $items += [pscustomobject]$cur }
+    foreach ($item in $items) {
+        if ($item.File -eq 'null') { $item.File = '' }
+        if ($item.File -and -not (Test-ProfileFileName $item.File)) { throw '订阅列表含无效文件名。' }
+    }
     return $items
 }
 
-# 订阅文件里的节点名（只用来预览；真正的筛选由内核做，所以这里同样区分大小写）
-# 认得两种常见写法：- {name: …, …} 和 - name: …（列表项可以顶格，name 也可以不是第一个键）
-function Get-NodeNames([string]$file) {
-    $path = Join-Path $VergeDir "profiles\$file"; $names = @()
-    if (-not $file -or -not (Test-Path -LiteralPath $path)) { return $names }
-    $lines = [System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8)
-    $start = -1; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^proxies:\s*(#.*)?$') { $start = $i; break } }
-    if ($start -lt 0) { return $names }
-    $ind = -1
-    for ($i = $start + 1; $i -lt $lines.Count -and $lines[$i] -notmatch '^[^\s#-]'; $i++) {
-        $l = $lines[$i]
-        if ($l -match '^(\s*)-\s*(.*)$') {
-            if ($ind -lt 0) { $ind = $Matches[1].Length }
-            if ($Matches[1].Length -ne $ind) { continue }
-            $rest = $Matches[2]
-            if ($rest -match '^\{\s*name:\s*("[^"]*"|''[^'']*''|[^,}]+)') { $names += $Matches[1].Trim().Trim("'").Trim('"') }
-            elseif ($rest -match '^name:\s*(.+)$') { $names += $Matches[1].Trim().Trim("'").Trim('"') }
-        } elseif ($ind -ge 0 -and $l -match ('^ {' + ($ind + 2) + '}name:\s*(.+)$')) { $names += $Matches[1].Trim().Trim("'").Trim('"') }
+# 预览、生成、刷新及导出共用同一组候选。
+function Get-SubscriptionProxyItems([string]$file) {
+    if (-not $file) { return }
+    $path = Get-ProfileFilePath $file
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    $section = New-Object System.Collections.Generic.List[string]
+    $inside = $false
+    foreach ($line in [IO.File]::ReadAllLines($path, [Text.Encoding]::UTF8)) {
+        if ($line -match '^proxies:\s*(#.*)?$') {
+            if ($inside) { throw '订阅含重复的 proxies 段。' }
+            $inside = $true
+            continue
+        }
+        if (-not $inside) { continue }
+        if ($line -match '^[^\s#-]') { break }
+        $section.Add($line)
     }
-    return $names | Where-Object { $_ -cnotmatch $InfoFilter }
+    foreach ($item in (Split-YamlProxyItems $section.ToArray())) {
+        $fields = $item.Fields
+        if (-not $fields.name -or -not $fields.type -or $fields.type -eq 'direct' -or $fields.name -cmatch $InfoFilter) { continue }
+        if (Test-UnsafeYamlSyntax $item.NormLines) { continue }
+        $item
+    }
 }
 
-# 提取订阅文件里 proxies: 下的原始节点块并缩进到 payload: 下（使用 type: inline 彻底绕开 CVR 2.5.10+ 服务沙盒 SAFE_PATHS 限制）
+function Get-NodeNames([string]$file) {
+    foreach ($item in (Get-SubscriptionProxyItems $file)) { $item.Fields.name }
+}
+
 function Get-ProxiesPayload([string]$file) {
-    $path = Join-Path $VergeDir "profiles\$file"
-    if (-not $file -or -not (Test-Path -LiteralPath $path)) { return '' }
-    $lines = [System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8)
-    $start = -1; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^proxies:\s*(#.*)?$') { $start = $i; break } }
-    if ($start -lt 0) { return '' }
     $out = New-Object System.Collections.Generic.List[string]
-    for ($i = $start + 1; $i -lt $lines.Count -and $lines[$i] -notmatch '^[^\s#-]'; $i++) {
-        $l = $lines[$i]
-        if ([string]::IsNullOrWhiteSpace($l) -or $l -match '^\s*#') { continue }
-        $out.Add('      ' + $l)
+    foreach ($item in (Get-SubscriptionProxyItems $file)) {
+        foreach ($line in $item.NormLines) { $out.Add('      ' + $line) }
     }
     return ($out -join "`n")
 }
 
-# 原地刷新已有「组合配置」中的内联订阅节点（不需要管理员，也不用重答问题）
-function Invoke-UpdateNodes {
-    $existing = Get-Subscriptions | Where-Object { $_.Type -eq 'local' -and $_.File -and (Test-Path "$VergeDir\profiles\$($_.File)") -and ((Read-Text "$VergeDir\profiles\$($_.File)").StartsWith($ProfileMarker)) } | Select-Object -First 1
-    if (-not $existing) { throw '还没有生成过「组合配置」：请先完整运行一次脚本。' }
-    $profPath = Join-Path $VergeDir "profiles\$($existing.File)"
-    $outLines = New-Object System.Collections.Generic.List[string]
-    $curSrc = ''
-    $inPayload = $false
-    $count = 0
-    foreach ($raw in [System.IO.File]::ReadAllLines($profPath, [System.Text.Encoding]::UTF8)) {
-        $l = $raw.TrimEnd("`r")
-        if ($inPayload) {
-            if ($l.StartsWith('      ')) { continue }
-            $inPayload = $false
+# 只处理生成器的内联 provider 格式。每个 provider 必须各有一个来源和 payload。
+function Get-SyncedProfileText([string]$text) {
+    $files = @(Get-Subscriptions | Where-Object { $_.Type -eq 'remote' -and $_.File } | ForEach-Object File)
+    $result = New-Object System.Collections.Generic.List[string]
+    $section = $false; $seen = $false; $inside = $false
+    $providers = 0; $completed = 0; $source = ''; $inline = $false
+    foreach ($line in ($text.Replace("`r`n", "`n") -split "`n")) {
+        if ($inside -and $line.StartsWith('      ')) { continue }
+        $inside = $false
+        if ($line -match '^proxy-providers:\s*$') {
+            if ($seen) { throw '组合配置包含多个 proxy-providers 段。' }
+            $seen = $true; $section = $true
+            $result.Add($line)
+            continue
+        } elseif ($line -match '^[^\s#]') { $section = $false }
+        if ($section -and $line -match '^  [^ #].*:\s*$') {
+            if ($providers -ne $completed) { throw '订阅条目缺少节点或来源。' }
+            $providers++; $inline = $false; $source = ''
+        } elseif ($section -and $line -eq '    type: inline') {
+            if ($inline -or $providers -eq $completed) { throw '内联订阅类型重复或位置异常。' }
+            $inline = $true
+        } elseif ($section -and $line -match '^    # setup-clash-ai source-file:\s*(\S+)\s*$') {
+            if ($source -or $providers -eq $completed -or $files -notcontains $Matches[1]) { throw '订阅来源无效或重复，请重新生成组合配置。' }
+            $source = $Matches[1]
+        } elseif ($section -and $line -eq '    payload:') {
+            if (-not $inline -or -not $source -or $providers -eq $completed) { throw '无法确认内联订阅来源。' }
+            $payload = Get-ProxiesPayload $source
+            if (-not $payload) { throw '订阅文件缺失或筛选后没有可用节点，请更新订阅。' }
+            $result.Add($line)
+            $result.Add($payload)
+            $inside = $true; $completed++
+            continue
+        } elseif ($section -and $line -notmatch '^(?:\s*(?:#.*)?|    (?:exclude-filter|exclude-type|override):.*|      (?:additional-prefix|interface-name):.*)$') {
+            throw '无法识别订阅结构，请完整重新生成组合配置。'
         }
-        if ($l -match '^    # setup-clash-ai source-file:\s*(\S+)$') {
-            $curSrc = $Matches[1]
-            $outLines.Add($l)
-        } elseif ($curSrc -and $l -eq '    payload:') {
-            $pl = Get-ProxiesPayload $curSrc
-            if (-not $pl) { throw "订阅文件 $curSrc 不存在或没有节点：请先在 Clash Verge 订阅页更新订阅；若已删除或重新导入过订阅（底层文件名已变），请不带 -UpdateNodes 重新运行一次脚本。" }
-            $outLines.Add('    payload:')
-            $outLines.Add($pl)
-            $curSrc = ''
-            $inPayload = $true
-            $count++
-        } else {
-            if (-not $l.StartsWith('    ')) { $curSrc = '' }
-            $outLines.Add($l)
-        }
+        $result.Add($line)
     }
-    if ($count -eq 0) { throw '当前「组合配置」还是旧版 type: file 格式，请完整重新运行一次脚本升级到内联格式。' }
-    $updated = ($outLines -join "`n") + "`n"
-    $mihomo = @("$env:ProgramFiles\Clash Verge\verge-mihomo.exe", "$env:LOCALAPPDATA\Programs\Clash Verge\verge-mihomo.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $checkFile = Join-Path $env:TEMP 'Combined-Profile.update-check.yaml'
-    Write-Text $checkFile $updated
-    if ($mihomo) {
-        $out = & $mihomo -t -d $VergeDir -f $checkFile 2>&1 | Out-String
-        if ($out -notmatch 'test is successful') { Remove-Item $checkFile -ErrorAction SilentlyContinue; throw "刷新节点后内核检查未通过，未改动原文件：`n$out" }
-    }
-    Remove-Item $checkFile -ErrorAction SilentlyContinue
-    Write-Text $profPath $updated
-    Say "已从 $count 个订阅文件同步最新节点到「组合配置」（$($existing.File)）。在 Clash Verge「订阅」页点一下重新激活即可生效。" 'Green'
+    $markerCount = [regex]::Matches($text, '(?m)^[ \t]*# setup-clash-ai source-file:').Count
+    if (-not $providers -or $providers -ne $completed -or $markerCount -ne $completed) { throw '无法核对所有内联订阅，请重新生成组合配置。' }
+    return ($result -join "`n")
 }
 
-# 查找当前或已有的「组合配置」文件路径（优先找 current 指向的组合配置，其次找第一个 local 组合配置）
-function Find-CombinedProfilePath {
-    $all = @(Get-Subscriptions)
-    $pFile = Join-Path $VergeDir 'profiles.yaml'
-    if (Test-Path -LiteralPath $pFile) {
-        $cm = Select-String -LiteralPath $pFile -Pattern '^current:\s*(\S+)' | Select-Object -First 1
-        if ($cm) {
-            $cUid = $cm.Matches[0].Groups[1].Value.Trim()
-            $cSub = $all | Where-Object { $_.Uid -eq $cUid -and $_.File } | Select-Object -First 1
-            if ($cSub) {
-                $cp = Join-Path $VergeDir "profiles\$($cSub.File)"
-                if ((Test-Path -LiteralPath $cp) -and (Read-Text $cp).TrimStart([char]0xFEFF).StartsWith($ProfileMarker)) { return $cp }
-            }
-        }
+function Assert-PayloadSynced([string]$profilePath) {
+    $text = (Read-Text $profilePath).Replace("`r`n", "`n")
+    $expected = Get-SyncedProfileText $text
+    if (-not [string]::Equals($text, $expected, [StringComparison]::Ordinal)) {
+        throw '组合配置与筛选后的订阅内容不同，请先运行 -UpdateNodes 再导出。'
     }
-    $ex = $all | Where-Object { $_.Type -eq 'local' -and $_.File -and (Test-Path -LiteralPath "$VergeDir\profiles\$($_.File)") -and (Read-Text "$VergeDir\profiles\$($_.File)").TrimStart([char]0xFEFF).StartsWith($ProfileMarker) } | Select-Object -First 1
-    if ($ex) { return (Join-Path $VergeDir "profiles\$($ex.File)") }
+}
+
+function Invoke-UpdateNodes {
+    $profPath = Find-CombinedProfilePath
+    if (-not $profPath) { throw '未找到组合配置，请先运行完整配置。' }
+    $original = Read-Text $profPath
+    $updated = Get-SyncedProfileText $original
+    if (Test-UnsafeYamlSyntax ($updated -split "`n")) { throw '仍含无法确认安全的 YAML 合并或转义键，请检查节点并重建。' }
+    $mihomo = @("$env:ProgramFiles\Clash Verge\verge-mihomo.exe", "$env:LOCALAPPDATA\Programs\Clash Verge\verge-mihomo.exe") | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $mihomo) { throw '找不到 Mihomo 内核，未刷新节点。' }
+    $id = [guid]::NewGuid().ToString('N')
+    $backupDir = Join-Path $VergeDir ("setup-backup-nodes-" + $id)
+    New-PrivateDirectory $backupDir
+    $checkFile = Join-Path $backupDir 'candidate.check.yaml'
+    $backup = Join-Path $backupDir ([IO.Path]::GetFileName($profPath))
+    try {
+        Write-Text $checkFile $updated
+        try { $out = & $mihomo -t -d $VergeDir -f $checkFile 2>&1 | Out-String }
+        catch { throw '内核检查失败，未改动原文件。' }
+        if ($LASTEXITCODE -ne 0 -or $out -notmatch 'test is successful') { throw '内核检查未通过，未改动原文件。' }
+        if (-not [string]::Equals($updated, (Read-Text $checkFile), [StringComparison]::Ordinal)) { throw '临时文件在检查期间发生变化，已取消刷新。' }
+        Assert-PayloadSynced $checkFile
+        if (-not [string]::Equals($original, (Read-Text $profPath), [StringComparison]::Ordinal)) { throw '组合配置在检查期间发生变化，已取消刷新。' }
+        # NTFS 的替换备份可能保留原文件的 ACL，先向私有目录写入可核对的原文。
+        [IO.File]::Copy($profPath, $backup)
+        if (-not [string]::Equals($original, (Read-Text $backup), [StringComparison]::Ordinal)) { throw '备份与读取的原文不一致，已取消刷新。' }
+        [IO.File]::Replace($checkFile, $profPath, [NullString]::Value)
+    } finally {
+        if ([IO.File]::Exists($checkFile)) { [IO.File]::Delete($checkFile) }
+    }
+    Say "组合配置已更新，原文件备份到 $backup 。在订阅页重新激活后生效。" 'Green'
+}
+
+function Test-LocalProfileMarker($item, [string]$marker) {
+    if ($item.Type -ne 'local' -or $item.File -notmatch '\.ya?ml$') { return $false }
+    $path = Get-ProfileFilePath $item.File
+    return ((Test-Path -LiteralPath $path -PathType Leaf) -and (Read-Text $path).StartsWith($marker))
+}
+
+function Find-CombinedProfilePath {
+    $all = @(Get-Subscriptions | Where-Object { $_.Type -eq 'local' -and $_.File })
+    $cm = Select-String -LiteralPath (Join-Path $VergeDir 'profiles.yaml') -Pattern '^current:\s*(\S+)' | Select-Object -First 1
+    $uid = if ($cm) { Unquote-Yaml $cm.Matches[0].Groups[1].Value } else { '' }
+    foreach ($item in ($all | Sort-Object { $_.Uid -ne $uid })) {
+        $path = Get-ProfileFilePath $item.File
+        if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Read-Text $path).StartsWith($ProfileMarker)) { return $path }
+    }
     return ''
 }
 
@@ -384,9 +421,27 @@ function Decode-Base64Utf8([string]$b64) {
     switch ($s.Length % 4) {
         2 { $s += '==' }
         3 { $s += '=' }
-        1 { throw "无效的 Base64 内容：$b64" }
+        1 { throw '无效的 Base64 内容。' }
     }
     return [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))
+}
+
+function Test-UnsafeYamlSyntax([string[]]$lines) {
+    foreach ($line in $lines) {
+        if ($line -match '^\s*#') { continue }
+        if ($line -match '(?:^|[\s,{])(?:<<\s*:|"(?:[^"\\]|\\.)*\\[xXuU][^"]*"\s*:)') { return $true }
+    }
+    return $false
+}
+
+function Test-UnsafeProxyCertificate([string[]]$lines) {
+    # 仅用于自建/独享链式落地节点：同时拒绝跳过证书校验及合并、转义键。机场中转订阅节点由内层 HTTPS / 链式落地端到端 TLS 保证安全。
+    if (Test-UnsafeYamlSyntax $lines) { return $true }
+    foreach ($line in $lines) {
+        if ($line -match '^\s*#') { continue }
+        if ($line -match 'skip-cert-verify[''"]?\s*:(?!\s*(?:false|0|''false''|"false")\s*(?:[,}]|#|$))') { return $true }
+    }
+    return $false
 }
 
 function Parse-UriQuery([string]$q) {
@@ -397,21 +452,37 @@ function Parse-UriQuery([string]$q) {
         $parts = $kv -split '=', 2
         $k = [uri]::UnescapeDataString($parts[0])
         $v = if ($parts.Count -gt 1) { [uri]::UnescapeDataString($parts[1]) } else { '' }
+        if ($k -in 'insecure','allowInsecure','skip-cert-verify' -and $v -notin 'false','0') { throw '禁止跳过证书校验。' }
         $h[$k] = $v
     }
     return $h
 }
 
 function Convert-ShareUriToProxy([string]$rawUri, [int]$idx, [string]$dialerGroup = '链式前置') {
+    try {
+        $node = Convert-ShareUriFields $rawUri $idx $dialerGroup
+        if ($node.Name -match '[\x00-\x1F\x7F\u2028\u2029]' -or (Test-UnsafeProxyCertificate ($node.Yaml -split "\n"))) { throw '节点字段无效。' }
+        return $node
+    } catch {
+        throw "第 $idx 个节点的编码、地址、认证字段或证书校验选项无效。"
+    }
+}
+
+function Convert-ShareUriFields([string]$rawUri, [int]$idx, [string]$dialerGroup) {
     $u = $rawUri.Trim()
+    if ($u -match '(?i)%(?:00|0a|0d)') { throw '节点字段含控制字符。' }
     if ($u -match '^vmess://(.+)$') {
         $payload = $Matches[1].Trim()
-        $j = (Decode-Base64Utf8 $payload) | ConvertFrom-Json
+        $j = (Decode-Base64Utf8 $payload) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($prop in $j.PSObject.Properties) {
+            if ($prop.Name -in 'insecure','allowInsecure','skip-cert-verify' -and [string]$prop.Value -notin 'false','0') { throw '禁止跳过证书校验。' }
+            if ([string]$prop.Value -match '[\x00-\x1F\x7F\u2028\u2029]') { throw '节点字段含控制字符。' }
+        }
         $name = if ($j.ps -and ([string]$j.ps).Trim()) { ([string]$j.ps).Trim() } else { "chain-vmess-$idx" }
         $srv = ([string]$j.add).Trim().Trim('[', ']')
         $port = [int]$j.port
         $uuid = ([string]$j.id).Trim()
-        if (-not $srv -or -not $port -or -not $uuid) { throw "vmess 链接缺少服务器、端口或 UUID：$u" }
+        if (-not $srv -or -not $port -or -not $uuid) { throw "vmess 链接缺少服务器、端口或 UUID（第 $idx 个节点）" }
         $aid = 0; [void][int]::TryParse([string]$j.aid, [ref]$aid)
         $cipher = if ($j.scy -and ([string]$j.scy).Trim()) { ([string]$j.scy).Trim() } else { 'auto' }
         $tls = (([string]$j.tls) -eq 'tls' -or ([string]$j.tls) -eq 'true')
@@ -467,11 +538,11 @@ function Convert-ShareUriToProxy([string]$rawUri, [int]$idx, [string]$dialerGrou
             else { $userInfo = [uri]::UnescapeDataString($userInfo) }
         } else {
             $decoded = Decode-Base64Utf8 $body
-            if ($decoded -notmatch '^(.+)@(\[[^\]]+\]|[^:/?#]+):(\d+)/?$') { throw "无法解析 ss 链接：$u" }
+            if ($decoded -notmatch '^(.+)@(\[[^\]]+\]|[^:/?#]+):(\d+)/?$') { throw "无法解析 ss 链接（第 $idx 个节点）" }
             $userInfo = $Matches[1]; $srv = $Matches[2].Trim('[', ']'); $port = [int]$Matches[3]
         }
         $mp = $userInfo -split ':', 2
-        if ($mp.Count -lt 2) { throw "ss 链接缺少加密方式或密码：$u" }
+        if ($mp.Count -lt 2) { throw "ss 链接缺少加密方式或密码（第 $idx 个节点）" }
         $lines = New-Object System.Collections.Generic.List[string]
         $lines.Add("  - name: $(YQ $frag)")
         $lines.Add("    type: ss")
@@ -519,7 +590,6 @@ function Convert-ShareUriToProxy([string]$rawUri, [int]$idx, [string]$dialerGrou
             $lines.Add("    port: $port")
             $lines.Add("    password: $(YQ ([uri]::UnescapeDataString($userRaw)))")
             if ($q['sni']) { $lines.Add("    sni: $(YQ $q['sni'])") }
-            if ($q['insecure'] -in '1', 'true' -or $q['allowInsecure'] -in '1', 'true') { $lines.Add("    skip-cert-verify: true") }
             if ($q['obfs']) {
                 $lines.Add("    obfs: $(YQ $q['obfs'])")
                 if ($q['obfs-password']) { $lines.Add("    obfs-password: $(YQ $q['obfs-password'])") }
@@ -533,7 +603,6 @@ function Convert-ShareUriToProxy([string]$rawUri, [int]$idx, [string]$dialerGrou
             $sni = if ($q['sni']) { $q['sni'] } elseif ($q['peer']) { $q['peer'] } else { '' }
             if ($sni) { $lines.Add("    sni: $(YQ $sni)") }
             if ($q['fp']) { $lines.Add("    client-fingerprint: $(YQ $q['fp'])") }
-            if ($q['allowInsecure'] -in '1', 'true' -or $q['insecure'] -in '1', 'true') { $lines.Add("    skip-cert-verify: true") }
             $net = if ($q['type']) { $q['type'].ToLower() } else { 'tcp' }
             if ($net -eq 'ws') {
                 $lines.Add("    network: ws")
@@ -558,7 +627,6 @@ function Convert-ShareUriToProxy([string]$rawUri, [int]$idx, [string]$dialerGrou
                 if ($sni) { $lines.Add("    servername: $(YQ $sni)") }
                 if ($q['fp']) { $lines.Add("    client-fingerprint: $(YQ $q['fp'])") }
                 if ($q['flow']) { $lines.Add("    flow: $(YQ $q['flow'])") }
-                if ($q['allowInsecure'] -in '1', 'true' -or $q['insecure'] -in '1', 'true') { $lines.Add("    skip-cert-verify: true") }
                 if ($sec -eq 'reality' -and $q['pbk']) {
                     $lines.Add("    reality-opts:")
                     $lines.Add("      public-key: $(YQ $q['pbk'])")
@@ -580,7 +648,7 @@ function Convert-ShareUriToProxy([string]$rawUri, [int]$idx, [string]$dialerGrou
         if ($dialerGroup) { $lines.Add("    dialer-proxy: $(YQ $dialerGroup)") }
         return [pscustomobject]@{ Name = $name; Yaml = ($lines -join "`n") }
     }
-    throw "不支持或格式有误的代理节点链接：$u（支持 vmess / vless / trojan / ss / hysteria2 / socks5）"
+    throw "不支持或格式有误的代理节点链接（第 $idx 个节点）（支持 vmess / vless / trojan / ss / hysteria2 / socks5）"
 }
 
 function Parse-ProxyItemLines([string[]]$itemLines, [int]$baseIndent) {
@@ -722,9 +790,6 @@ function Convert-ProxyFieldsToUri([hashtable]$f) {
         }
         if ($sniVal) { $qp.Add("sni=$([uri]::EscapeDataString($sniVal))") }
         if ($f['client-fingerprint']) { $qp.Add("fp=$([uri]::EscapeDataString($f['client-fingerprint']))") }
-        if ($f['skip-cert-verify'] -in 'true', '1') {
-            $qp.Add($(if ($t -eq 'hysteria2') { 'insecure=1' } else { 'allowInsecure=1' }))
-        }
         if ($t -eq 'hysteria2' -and $f['obfs']) {
             $qp.Add("obfs=$([uri]::EscapeDataString($f['obfs']))")
             if ($f['obfs-password']) { $qp.Add("obfs-password=$([uri]::EscapeDataString($f['obfs-password']))") }
@@ -808,6 +873,9 @@ function Resolve-ChainNodes([string]$spec, [string]$existingProfPath) {
     if ($trimmed.ToLower() -eq 'keep') {
         $kept = @(Get-ExistingChainNodes $existingProfPath '链式前置')
         if ($kept.Count -eq 0) { throw '指定了 -ChainNodes keep，但已有「组合配置」中没有检测到任何带 dialer-proxy 的链式落地节点。' }
+        foreach ($node in $kept) {
+            if (Test-UnsafeProxyCertificate ($node.Yaml -split "\n")) { throw '原链式节点跳过证书校验，请更换节点。' }
+        }
         return $kept
     }
     $rawContent = if (Test-SafeLeafPath $trimmed) { Read-Text $trimmed } else { $trimmed }
@@ -823,6 +891,7 @@ function Resolve-ChainNodes([string]$spec, [string]$existingProfPath) {
         $seen = @{}
         foreach ($p in (Split-YamlProxyItems $sec.ToArray())) {
             if ($p.Fields['type'] -eq 'direct' -or -not $p.Fields['name']) { continue }
+            if (Test-UnsafeProxyCertificate $p.NormLines) { throw '链式节点禁止跳过证书校验。' }
             $nm = $p.Fields['name']; $base = $nm; $n = 2
             while ($seen.ContainsKey($nm)) { $nm = "$base-$n"; $n++ }
             $seen[$nm] = $true
@@ -833,6 +902,7 @@ function Resolve-ChainNodes([string]$spec, [string]$existingProfPath) {
     }
     $tokens = @($rawContent -split '[\r\n,;]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
     $seen = @{}
+    if (-not $tokens.Count) { throw '未解析到可用的链式节点。' }
     $idx = 1
     foreach ($tok in $tokens) {
         $item = Convert-ShareUriToProxy $tok $idx '链式前置'
@@ -849,18 +919,88 @@ function Resolve-ChainNodes([string]$spec, [string]$existingProfPath) {
     return @($res.ToArray())
 }
 
+function New-PrivateDirectory([string]$stage) {
+    if (Test-Path -LiteralPath $stage) { throw '拒绝复用已有的临时目录或备份目录。' }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    [void][IO.Directory]::CreateDirectory($stage)
+    Set-Acl -LiteralPath $stage -AclObject $acl -ErrorAction Stop
+    $actual = Get-Acl -LiteralPath $stage -ErrorAction Stop
+    $rules = @($actual.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid) {
+        throw '无法确保私有目录仅本人可读。'
+    }
+}
+
+function Publish-MobileFiles([string]$outDir, $files) {
+    $mihomo = @("$env:ProgramFiles\Clash Verge\verge-mihomo.exe", "$env:LOCALAPPDATA\Programs\Clash Verge\verge-mihomo.exe") |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $mihomo) { throw '未找到 verge-mihomo.exe，无法校验，未发布移动配置。' }
+
+    $names = @('ClashMi-Mobile.yaml','Shadowrocket-AI.conf','Shadowrocket-ChainNodes.txt')
+    $dest = [IO.DirectoryInfo]::new($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($outDir))
+    # 仅替换专用导出目录。不更改现有目录的 ACL，不删除或移动无关文件。
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        if (-not $dest.Exists) { break }
+        if ($dest.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '导出目录不能是链接。' }
+        $entries = @($dest.GetFileSystemInfos())
+        $known = @($entries | Where-Object { $_.Name -in $names })
+        if ($known.Count -eq $entries.Count -and $dest.Parent -and $dest.FullName -ne $PWD.Path) {
+            foreach ($item in $known) {
+                if ($item -is [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw '导出文件不能是目录或链接。' }
+            }
+            break
+        }
+        if ($known.Count -or $attempt) { throw '请先将无关文件移出专用导出目录。' }
+        $dest = [IO.DirectoryInfo]::new((Join-Path $dest.FullName 'ClashAI-Mobile'))
+    }
+    [void]$dest.Parent.Create()
+    $stage = Join-Path $dest.Parent.FullName ('.mobile-' + [guid]::NewGuid().ToString('N'))
+    $old = $stage + '.old'
+    New-PrivateDirectory $stage
+    try {
+        foreach ($name in $files.Keys) { Write-Text (Join-Path $stage $name) $files[$name] }
+        $candidate = Join-Path $stage 'ClashMi-Mobile.yaml'
+        try {
+            $result = & $mihomo -t -d $VergeDir -f $candidate 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $result -notmatch 'test is successful') { throw '校验未通过。' }
+        } catch { throw 'Clash Mi 内核检查失败，未发布移动配置。' }
+
+        # 同卷重命名，旧清单在无链重导时随旧目录一并撤下。发布失败则恢复原目录。
+        if ($dest.Exists) { [IO.Directory]::Move($dest.FullName, $old) }
+        try { [IO.Directory]::Move($stage, $dest.FullName) }
+        catch {
+            if ([IO.Directory]::Exists($old)) { [IO.Directory]::Move($old, $dest.FullName) }
+            throw
+        }
+        if ([IO.Directory]::Exists($old)) {
+            foreach ($name in $names) { [IO.File]::Delete((Join-Path $old $name)) }
+            [IO.Directory]::Delete($old)
+        }
+    } finally {
+        if ([IO.Directory]::Exists($stage)) {
+            foreach ($name in $names) { [IO.File]::Delete((Join-Path $stage $name)) }
+            [IO.Directory]::Delete($stage)
+        }
+    }
+    return $dest.FullName
+}
+
 function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     $profPath = if ($sourceProfile) { $sourceProfile } else { Find-CombinedProfilePath }
     if (-not $profPath -or -not (Test-Path -LiteralPath $profPath)) {
         throw '找不到已生成的「组合配置」：请先完整运行一次脚本生成组合配置，再导出移动端配置。'
     }
-    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $resolvedOut = (Resolve-Path -LiteralPath $outDir).Path
+    Assert-PayloadSynced $profPath
+    $sourceLines = [System.IO.File]::ReadAllLines($profPath, [System.Text.Encoding]::UTF8)
+    if (Test-UnsafeYamlSyntax $sourceLines) { throw '组合配置含无法确认安全的 YAML 合并或转义键，请重新生成。' }
 
     # 按顶层键拆分 YAML 段落
     $sections = @{}
     $curKey = ''
-    foreach ($raw in [System.IO.File]::ReadAllLines($profPath, [System.Text.Encoding]::UTF8)) {
+    foreach ($raw in $sourceLines) {
         $l = $raw.TrimStart([char]0xFEFF).TrimEnd("`r")
         if ($l -match '^([a-zA-Z0-9_-]+):\s*(#.*)?$') {
             $curKey = $Matches[1]
@@ -873,6 +1013,9 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
 
     $flatProxies = New-Object System.Collections.Generic.List[string]
     $usedNames = @{}
+    $rawNames = @{}
+    $nameCounts = @{}
+    $resolvedGroups = @{}
     $chainedList = New-Object System.Collections.ArrayList
 
     # 1. 提取顶层非 direct 节点（保留 dialer-proxy，剔除桌面网卡 interface-name）
@@ -881,6 +1024,8 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
             if ($p.Fields['type'] -eq 'direct' -or -not $p.Fields['name']) { continue }
             $nm = $p.Fields['name']
             $usedNames[$nm] = $true
+            $rawNames[$nm] = $nm
+            $nameCounts[$nm]++
             $flatProxies.Add((Format-ProxyItemForTopLevel $p '' '' -StripInterface))
             if ($p.Fields['dialer-proxy']) {
                 [void]$chainedList.Add([pscustomobject]@{ Name = $nm; Dialer = $p.Fields['dialer-proxy']; Fields = $p.Fields })
@@ -919,12 +1064,14 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
                     $rawName = $item.Fields['name']
                     $pType = if ($item.Fields['type']) { $item.Fields['type'].ToLower() } else { '' }
                     if (-not $rawName) { continue }
+                    $nameCounts[$rawName]++
                     if ($pType -eq 'direct' -or ($exTypes -contains $pType)) { continue }
                     if ($exFilter -and ($rawName -cmatch $exFilter)) { continue }
                     $fullName = $prefix + $rawName
                     $baseN = $fullName; $dupIdx = 2
                     while ($usedNames.ContainsKey($fullName)) { $fullName = "$baseN $dupIdx"; $dupIdx++ }
                     $usedNames[$fullName] = $true
+                    $rawNames[$fullName] = $rawName
                     $pList.Add($fullName)
                     $flatProxies.Add((Format-ProxyItemForTopLevel $item $fullName '' -StripInterface))
                 }
@@ -946,7 +1093,7 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
             if ([string]::IsNullOrWhiteSpace($gl) -or $gl -match '^\s*#') { continue }
             if ($gl -match '^  -\s+([a-zA-Z0-9_-]+):\s*(.*)$') {
                 if ($curG) { [void]$groups.Add([pscustomobject]$curG) }
-                $curG = @{ Name = ''; Type = 'select'; Proxies = (New-Object System.Collections.Generic.List[string]); Use = (New-Object System.Collections.Generic.List[string]); Filter = ''; ExcludeFilter = ''; Url = ''; Interval = '' }
+                $curG = @{ Name = ''; Type = 'select'; ExplicitType = $false; Proxies = (New-Object System.Collections.Generic.List[string]); Use = (New-Object System.Collections.Generic.List[string]); Filter = ''; ExcludeFilter = ''; Url = ''; Interval = '' }
                 $listMode = ''
                 $k = $Matches[1]; $v = $Matches[2].Trim()
                 if ($k -eq 'name') { $curG.Name = Unquote-Yaml $v }
@@ -955,7 +1102,7 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
                 $listMode = ''
                 switch ($k) {
                     'name'           { $curG.Name = Unquote-Yaml $v }
-                    'type'           { $curG.Type = Unquote-Yaml $v }
+                    'type'           { $curG.Type = Unquote-Yaml $v; $curG.ExplicitType = $true }
                     'filter'         { $curG.Filter = Unquote-Yaml $v }
                     'exclude-filter' { $curG.ExcludeFilter = Unquote-Yaml $v }
                     'url'            { $curG.Url = Unquote-Yaml $v }
@@ -971,6 +1118,30 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
         if ($curG) { [void]$groups.Add([pscustomobject]$curG) }
     }
 
+    # 旧模板的普通境外解析使用独立 DNS 组。仅迁移该组的标准结构与两个默认引用。
+    # 若其他自定义规则、组或链式节点仍依赖它，保留原组，不改写这些引用。
+    $legacyDns = @($groups | Where-Object {
+        $_.Name -ceq 'DNS' -and $_.ExplicitType -and $_.Type -eq 'select' -and $_.Proxies.Count -eq 1 -and
+        $_.Proxies[0] -ceq '其他' -and $_.Use.Count -gt 0 -and -not $_.Filter -and -not $_.ExcludeFilter
+    })
+    $migrateDns = $legacyDns.Count -eq 1 -and $groups.Name -ccontains '其他' -and -not $usedNames.ContainsKey('DNS')
+    $legacyDnsKey = '^  (?:nameserver:|  [''"]?rule-set:ai-exclude[''"]?:)[ \t]*\['
+    $legacyDnsRef = '(?<=/dns-query)#DNS(?=[''"\s,\]&]|$)'
+    if ($migrateDns) {
+        $dnsLines = $sections['dns']
+        for ($i = 0; $i -lt $dnsLines.Count; $i++) {
+            if ($dnsLines[$i] -cmatch $legacyDnsKey) {
+                $dnsLines[$i] = $dnsLines[$i] -creplace $legacyDnsRef, '#其他'
+            }
+        }
+        $otherRefs = @($groups | Where-Object { $_.Proxies -ccontains 'DNS' })
+        $otherRefs += @($chainedList | Where-Object { $_.Dialer -ceq 'DNS' })
+        $otherRefs += @($flatProxies | Where-Object { $_ -cmatch '(?:^|[\s,{])dialer-proxy:\s*[''"]?DNS[''"]?(?=[\s,}]|$)' })
+        $otherRefs += @($dnsLines | Where-Object { $_ -cmatch '#DNS(?=[''"\s,\]&]|$)' })
+        $otherRefs += @($sections['rules'] | Where-Object { $_ -cmatch ',\s*DNS(?:,no-resolve)?[''"]?\s*(?:#.*)?$' })
+        $otherRefs += @($sections['rule-providers'] | Where-Object { $_ -cmatch '(?:^|[\s,{])proxy:\s*[''"]?DNS[''"]?(?=[\s,}]|$)' })
+        if (-not $otherRefs.Count) { $dropGroups += 'DNS' }
+    }
     $mobileGroupLines = New-Object System.Collections.Generic.List[string]
     $hasClaudeGroup = $false
     $adBlockDefaultReject = $false
@@ -992,7 +1163,12 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
                 if (-not $resolved.Contains($pn)) { $resolved.Add($pn) }
             }
         }
+        if ($g.Name -in 'Claude','AI','链式前置') {
+            [void]$resolved.Remove('REJECT')
+            $resolved.Insert(0, 'REJECT')
+        }
         if ($resolved.Count -eq 0) { $resolved.Add('REJECT') }
+        $resolvedGroups[$g.Name] = $resolved.ToArray()
         $mobileGroupLines.Add("  - name: $(YQ $g.Name)")
         $mobileGroupLines.Add("    type: $($g.Type)")
         $mobileGroupLines.Add("    proxies:")
@@ -1029,8 +1205,11 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
         foreach ($l in $sections['dns']) {
             if ($l -match '^\s*listen:\s*') { continue }
             $dl = $l.Replace('#直连-备用', '').Replace('#直连', '')
-            if ($dl -match "^(\s*'(?:rule-set:loyal-private|geosite:private)':\s*)\[.*\]\s*$") {
-                $dl = $Matches[1] + "['system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
+            if ($migrateDns -and $dl -match '^\s*# DNS 规则表第 4 条：') { continue }
+            if ($dl -match '^(\s*[''"]?(?:rule-set:loyal-private|geosite:private)[''"]?:)\s*(.*)$') {
+                $key = $Matches[1]
+                if ($Matches[2] -notmatch '^\[.*\]\s*(?:#.*)?$') { throw '无法安全转换私网 DNS，请重新生成组合配置。' }
+                $dl = $key + " ['system']"
             }
             $cleanDns.Add($dl)
         }
@@ -1070,17 +1249,6 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     ) -join "`n"
     $clashMiText += "`n"
 
-    $clashMiPath = Join-Path $resolvedOut 'ClashMi-Mobile.yaml'
-    Write-Text $clashMiPath $clashMiText
-
-    $mihomo = @("$env:ProgramFiles\Clash Verge\verge-mihomo.exe", "$env:LOCALAPPDATA\Programs\Clash Verge\verge-mihomo.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($mihomo) {
-        $out = & $mihomo -t -d $VergeDir -f $clashMiPath 2>&1 | Out-String
-        if ($out -notmatch 'test is successful') {
-            throw "导出的 ClashMi-Mobile.yaml 内核检查未通过：`n$out"
-        }
-    }
-
     # 5. 生成 iOS Shadowrocket 原生分流配置 Shadowrocket-AI.conf（以及链式落地节点一键导入清单）
     $inlineRp = @{}
     if ($sections.ContainsKey('rule-providers')) {
@@ -1109,30 +1277,26 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     }
 
     $claudeTarget = if ($hasClaudeGroup) { 'Claude' } else { 'AI' }
-    $chainNames = @($chainedList | ForEach-Object { $_.Name })
     $frontGroupName = if ($chainedList.Count -gt 0 -and $chainedList[0].Dialer) { $chainedList[0].Dialer } else { '链式前置' }
     $srGroups = New-Object System.Collections.Generic.List[string]
-    $nonChainLookahead = ''
-    $chainAlt = ''
-    if ($chainNames.Count -gt 0) {
-        $chainAlt = ($chainNames | ForEach-Object { (EscRe $_) -replace ',', '.' }) -join '|'
-        $nonChainLookahead = "(?!^($chainAlt)`$)"
-        if ($hasClaudeGroup) {
-            $srGroups.Add("Claude = select, REJECT, policy-regex-filter=^($chainAlt)`$")
+    # 只允许 Clash Mi 已展开的候选。Shadowrocket 使用不带订阅前缀的原名，重名无法区分。
+    function Add-SrGroup([string]$group) {
+        $alts = New-Object System.Collections.Generic.List[string]
+        foreach ($full in $resolvedGroups[$group]) {
+            if (-not $rawNames.ContainsKey($full)) { continue }
+            $name = $rawNames[$full]
+            if ($nameCounts[$name] -ne 1 -or $name -in 'DIRECT','REJECT','PASS','GLOBAL','AI','Claude','链式前置','其他') { continue }
+            $alts.Add((EscRe $name).Replace(',', '\x2C').Replace('#', '\x23').Replace(';', '\x3B').Replace('=', '\x3D'))
         }
-        $srGroups.Add("$frontGroupName = select, REJECT, policy-regex-filter=^${nonChainLookahead}(?!.*($InfoFilter)).+")
+        $choices = 'REJECT'
+        if ($group -eq 'AI' -and $hasClaudeGroup -and $resolvedGroups['AI'] -contains 'Claude') { $choices += ', Claude' }
+        if ($alts.Count) { $choices += ', policy-regex-filter=^(' + ($alts -join '|') + ')$' }
+        $srGroups.Add("$group = select, $choices")
     }
-    $aiRegex = if ($chainAlt) {
-        "^((${chainAlt})`$|(?!.*(${BlockAI}|${InfoFilter})).*(${RegionAI}|GPT))"
-    } else {
-        "^(?!.*(${BlockAI}|${InfoFilter})).*(${RegionAI}|GPT)"
-    }
-    if ($hasClaudeGroup) {
-        $srGroups.Add("AI = select, REJECT, Claude, policy-regex-filter=$aiRegex")
-    } else {
-        $srGroups.Add("AI = select, REJECT, policy-regex-filter=$aiRegex")
-    }
-    $srGroups.Add("其他 = select, policy-regex-filter=^${nonChainLookahead}(?!.*($InfoFilter)).+")
+    if ($hasClaudeGroup) { Add-SrGroup 'Claude' }
+    if ($chainedList.Count) { Add-SrGroup $frontGroupName }
+    Add-SrGroup 'AI'
+    Add-SrGroup '其他'
     if ($adBlockDefaultReject) {
         $srGroups.Add('广告拦截 = select, REJECT, DIRECT')
     }
@@ -1197,9 +1361,6 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/private.txt,DIRECT'
     if ($adBlockDefaultReject) {
         Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/reject.txt,广告拦截'
-    } else {
-        $srRules.Add('# 广告拦截默认关闭（与桌面端 PASS 一致；如需开启请取消下一行注释）')
-        $srRules.Add('# RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/reject.txt,REJECT')
     }
     Add-SrRule 'DOMAIN-SUFFIX,bing.com,其他'
     Add-SrRule 'RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/proxy.txt,其他'
@@ -1211,15 +1372,17 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     Add-SrRule 'FINAL,其他,dns-failed'
 
     $srHeader = @(
-        '# Shadowrocket（iOS 小火箭）AI 防封控与防泄露分流配置（由 Setup-ClashAI.ps1 自动导出）'
-        '# 用法：'
-        '#   1. 在 Shadowrocket 首页导入你的机场订阅链接；'
+        '# Shadowrocket 分流配置（由 Setup-ClashAI.ps1 自动导出）'
+        '# DNS 未按 AI 或 Claude 绑定出口，不能保证与桌面端同出口。'
+        '# 按订阅原名精确匹配，已排除重名。名称不能验证节点身份，订阅更新后请重新导出。'
+        '# 1. 导入订阅并启用本配置，全局路由选「配置」。先确认各组停在 REJECT，包括历史选择。'
     )
     if ($chainedList.Count -gt 0) {
-        $srHeader += "#   2. 打开同目录的 Shadowrocket-ChainNodes.txt，复制里面的独享落地节点链接导入 Shadowrocket，点节点右侧 (i) →「代理通过 (Proxy Via)」选「$frontGroupName」；"
-        $srHeader += "#   3. 导入并启用本配置文件（配置 → 使用配置），在首页全局路由保持「配置（Config）」，并到策略组给「$frontGroupName」$(if ($hasClaudeGroup) { '、「Claude」' } else { '' })和「AI」选好节点。"
+        $srHeader += '# 2. 导入 Shadowrocket-ChainNodes.txt 的链接。链接不含 Proxy Via 绑定。'
+        $srHeader += "# 3. 逐个打开落地节点 (i)，将「代理通过 (Proxy Via)」设为「$frontGroupName」并保存。"
+        $srHeader += '# 4. 核实全部绑定后选择前置、落地和其他节点，检查实际出口再使用。'
     } else {
-        $srHeader += '#   2. 导入并启用本配置文件（配置 → 使用配置），首页全局路由选「配置（Config）」，并到策略组给「AI」选一个非香港节点（默认停在 REJECT 防漏）。'
+        $srHeader += '# 2. 逐组核实节点身份和证书设置后选择节点，检查实际出口再使用。'
     }
 
     $srText = @(
@@ -1233,11 +1396,11 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
         'fallback-dns-server = https://1.1.1.1/dns-query#proxy, https://8.8.8.8/dns-query#proxy'
         'ipv6 = false'
         'prefer-ipv6 = false'
-        'dns-direct-system = false'
+        'dns-direct-system = true'
         'icmp-auto-reply = true'
         'always-reject-url-rewrite = false'
         'private-ip-answer = true'
-        'dns-direct-fallback-proxy = true'
+        'dns-direct-fallback-proxy = false'
         'block-quic = all-proxy'
         'always-real-ip = *.lan, *.local, *.localdomain, *.home.arpa, *.localhost, time.apple.com, *.ntp.org.cn, *.pool.ntp.org, captive.apple.com, detectportal.firefox.com, *.msftconnecttest.com, *.msftncsi.com, stun.*.*, localhost.ptlogin2.qq.com'
         'udp-policy-not-supported-behaviour = REJECT'
@@ -1250,34 +1413,26 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     ) -join "`n"
     $srText += "`n"
 
-    $srPath = Join-Path $resolvedOut 'Shadowrocket-AI.conf'
-    Write-Text $srPath $srText
-
-    $chainTxtPath = ''
+    $files = [ordered]@{
+        'ClashMi-Mobile.yaml' = $clashMiText
+        'Shadowrocket-AI.conf' = $srText
+    }
     if ($chainedList.Count -gt 0) {
         $uriLines = New-Object System.Collections.Generic.List[string]
-        $uriLines.Add('# Shadowrocket 链式代理（Proxy Via / 代理通过）独享落地节点导入清单')
-        $uriLines.Add('# 注意：此文件包含你的私有节点凭证，请勿上传到公开仓库！')
-        $uriLines.Add('# 操作步骤：')
-        $uriLines.Add('#   1. 全选复制下方节点链接，打开 Shadowrocket 会自动弹窗批量导入；')
-        $uriLines.Add("#   2. 导入并启用 Shadowrocket-AI.conf 后，点每个落地节点右侧的 (i) →「代理通过 (Proxy Via)」→ 选择「$frontGroupName」保存；")
-        $uriLines.Add("#   3. 在 Shadowrocket 首页给「$frontGroupName」选一个机场高速节点$(if ($hasClaudeGroup) { '，给「Claude」组选落地节点' } else { '' })，即可在手机上复刻桌面端链式代理！")
+        $uriLines.Add('# 私有链式节点凭证，勿公开。')
+        foreach ($line in $srHeader[3..($srHeader.Count - 1)]) { $uriLines.Add($line) }
         $uriLines.Add('')
         foreach ($cn in $chainedList) {
             $u = Convert-ProxyFieldsToUri $cn.Fields
             if ($u) { $uriLines.Add($u) }
             else { $uriLines.Add("# 节点 $($cn.Name)（类型 $($cn.Fields['type'])）不支持自动转链接，请在 Shadowrocket 手动添加并设「代理通过 → $frontGroupName」") }
         }
-        $chainTxtPath = Join-Path $resolvedOut 'Shadowrocket-ChainNodes.txt'
-        Write-Text $chainTxtPath (($uriLines -join "`n") + "`n")
+        $files['Shadowrocket-ChainNodes.txt'] = ($uriLines -join "`n") + "`n"
     }
 
-    Say "已导出移动端配置到 $resolvedOut ：" 'Green'
-    Say "  - Clash Mi / FlClash / CMFA（含全部内联节点$(if ($chainedList.Count -gt 0) { '与链式代理' } else { '' })，直接导入即用）：$clashMiPath" 'Green'
-    Say "  - Shadowrocket 分流配置（自动禁 QUIC、防 DNS 泄露$(if ($hasClaudeGroup) { '、Claude 锁死组' } else { '' })）：$srPath" 'Green'
-    if ($chainTxtPath) {
-        Say "  - Shadowrocket 链式落地节点一键导入链接（含私人密钥，勿公开）：$chainTxtPath" 'Yellow'
-    }
+    $resolvedOut = Publish-MobileFiles $outDir $files
+    Say "已校验 Clash Mi 并导出到 $resolvedOut。目录含私有凭证，请勿公开。" 'Green'
+    Say 'Shadowrocket 按节点原名匹配，DNS 未绑定 AI 或 Claude 出口。请按配置顶部指引逐项核实。' 'Yellow'
 }
 function Get-DualExitState {
     $merge = Join-Path $VergeDir 'profiles\Merge.yaml'
@@ -1288,37 +1443,6 @@ function Get-DualExitState {
     }
     if ($t -match '(?m)^interface-name:\s*(.+?)\s*$') { return [pscustomobject]@{ Mode = 'all'; Clash = $Matches[1]; Default = '' } }
     return $null
-}
-
-# split 双出口：分别下载 1 MB，看是哪块网卡在收（会经 Clash 出口用掉约 1 MB 流量）
-function Test-SplitExit([string]$clashIf, [string]$defaultIf) {
-    $cases = @(
-        @{ Kind = 'proxy'; What = "代理流量走 Clash 出口（$clashIf）"; Url = 'https://speed.cloudflare.com/__down?bytes=1048576'; Range = ''; Want = $clashIf; Other = $defaultIf },
-        @{ Kind = 'direct'; What = "直连流量走默认出口（$defaultIf）"; Url = 'https://mirrors.aliyun.com/ubuntu/ls-lR.gz'; Range = '0-1048575'; Want = $defaultIf; Other = $clashIf }
-    )
-    foreach ($c in $cases) {
-        $wantNic = Get-NetAdapter -Name $c.Want -ErrorAction SilentlyContinue
-        $w0 = if ($wantNic) { (Get-NetAdapterStatistics -Name $c.Want).ReceivedBytes } else { 0 }
-        $o0 = (Get-NetAdapterStatistics -Name $c.Other).ReceivedBytes
-        $ca = @('-s', '-o', 'NUL', '-m', '30', '-w', '%{size_download}'); if ($c.Range) { $ca += @('-r', $c.Range) }
-        [int64]$got = 0; [void][int64]::TryParse([string](curl.exe @ca $c.Url), [ref]$got)
-        $w = if ($wantNic) { (Get-NetAdapterStatistics -Name $c.Want).ReceivedBytes - $w0 } else { 0 }
-        $o = (Get-NetAdapterStatistics -Name $c.Other).ReceivedBytes - $o0
-        $detail = "{0} 收到 {1:N0} KB，{2} 收到 {3:N0} KB" -f $c.Want, ($w / 1KB), $c.Other, ($o / 1KB)
-        if ($got -lt 512KB) { Mark '跳过' $c.What ("下载没成功（只下到 {0:N0} KB）" -f ($got / 1KB)) }
-        elseif ($w -ge $got * 0.9 -and $o -lt $got * 0.5) { Mark '通过' $c.What $detail }
-        elseif ($c.Kind -eq 'direct' -and $o -ge $got * 0.9) {
-            if (-not $wantNic -or $wantNic.Status -ne 'Up') {
-                Mark '通过' "默认出口（$defaultIf）未连接已自动切备用" "$detail（已正常改走 $clashIf）"
-            } else {
-                $defIp = (Get-NetIPAddress -InterfaceAlias $defaultIf -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
-                $probe = if ($defIp) { curl.exe --interface $defIp -s -o NUL -m 4 -w '%{http_code}' 'https://223.5.5.5/resolve?name=qq.com&type=A' } else { '' }
-                if ($probe -ne '200') { Mark '通过' "默认出口（$defaultIf）断外网已自动切备用" "$detail（当前不通外网，已正常改走 $clashIf）" }
-                else { Mark '失败' $c.What $detail }
-            }
-        }
-        else { Mark '失败' $c.What $detail }
-    }
 }
 
 # ───────────── 验证模式 ─────────────
@@ -1335,10 +1459,10 @@ function Invoke-Verify {
             $j = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
             $labs = if ($j.browser -and $j.browser.enabled_labs_experiments) { @($j.browser.enabled_labs_experiments) } else { @() }
             if ($labs -contains 'enable-quic@2') { Mark '通过' "$name 已关 HTTP/3（QUIC）" 'enable-quic = Disabled' }
-            else { Mark '提醒' "$name 还没关 HTTP/3（QUIC）" "TUN 会静默丢弃 UDP 443，不关会导致切任何节点都卡：打开 ${scheme}://flags/#enable-quic 设为 Disabled 并重启浏览器" }
+            else { Mark '提醒' "$name 未检测到禁用 HTTP/3 的设置（QUIC）" "若 UDP 443 受限且网页加载慢，可对比关闭 QUIC 前后的表现。打开 ${scheme}://flags/#enable-quic 设为 Disabled 并重启浏览器" }
             $doh = if ($j.dns_over_https -and $j.dns_over_https.mode) { [string]$j.dns_over_https.mode } else { 'automatic' }
             if ($doh -eq 'off') { Mark '通过' "$name 已关安全 DNS（DoH）" 'dns_over_https = off' }
-            else { Mark '提醒' "$name 还没关安全 DNS（DoH）" "当前模式为 $doh，会绕过 Clash 的 Fake-IP：到浏览器设置关闭「使用安全 DNS」" }
+            else { Mark '提醒' "$name 未检测到禁用安全 DNS 的设置（DoH）" "当前模式为 $doh。核实浏览器解析路径，独立 DoH 可能绕过 Fake-IP" }
         } catch {}
     }
     function Check-GeckoBrowser([string]$name, [string[]]$roots) {
@@ -1348,33 +1472,76 @@ function Invoke-Verify {
         $extPath = Join-Path $prefsFile.DirectoryName 'extension-settings.json'
         $ext = if (Test-Path -LiteralPath $extPath) { Read-Text $extPath } else { '' }
         if ($p -match '(?m)^user_pref\("network\.http\.http3\.enable",\s*false\);') { Mark '通过' "$name 已关 HTTP/3（QUIC）" 'network.http.http3.enable = false' }
-        else { Mark '提醒' "$name 还没关 HTTP/3（QUIC）" 'TUN 会静默丢弃 UDP 443，不关会导致网页卡顿：about:config 把 network.http.http3.enable 设为 false' }
+        else { Mark '提醒' "$name 未检测到禁用 HTTP/3 的设置（QUIC）" '若 UDP 443 受限且网页加载慢，可在 about:config 将 network.http.http3.enable 设为 false' }
         if ($p -match '(?m)^user_pref\("network\.trr\.mode",\s*5\);') { Mark '通过' "$name 已关安全 DNS（DoH）" 'network.trr.mode = 5' }
-        else { Mark '提醒' "$name 未显式关闭安全 DNS（DoH）" '建议到设置 → 隐私与安全 →「基于 HTTPS 的 DNS」选「关闭」（或 about:config 设 network.trr.mode = 5）' }
+        else { Mark '提醒' "$name 未显式关闭安全 DNS（DoH）" '请核实浏览器解析路径。若需要统一交给 Clash 解析，可检查 network.trr.mode' }
         $rtcOff = ($p -match '(?m)^user_pref\("media\.peerconnection\.enabled",\s*false\);') -or ($ext -match '"network\.peerConnectionEnabled"[\s\S]*?"value":\s*false')
         if ($ext -match 'jid0-oFxt2GoakYukFl7Yp42Kq@jetpack' -and -not $rtcOff) {
-            Mark '提醒' "$name 装有 WebRTC Control（TUN 下会失效）" 'TUN 无系统代理下它会回退放行 UDP 暴露国内 STUN 真实 IP：请卸载它，改设 media.peerconnection.enabled = false 或装 Disable WebRTC'
+            Mark '提醒' "$name 检测到 WebRTC Control 记录" '无法从扩展记录确认实际保护效果。请核实 STUN 的出口和通话需求'
         } elseif ($rtcOff) {
             Mark '通过' "$name 已关闭 WebRTC" 'media.peerconnection.enabled = false'
         } elseif ($p -match '(?m)^user_pref\("media\.peerconnection\.ice\.default_address_only",\s*true\);' -and $p -match '(?m)^user_pref\("media\.peerconnection\.ice\.no_host",\s*true\);') {
             Mark '通过' "$name 已限制 WebRTC 网卡暴露" 'default_address_only + no_host（注意国内 STUN 仍可能走直连，高风控场景建议关 media.peerconnection.enabled）'
         } else {
-            Mark '提醒' "$name 未关闭 WebRTC" '分流模式下网页可借国内 STUN 直连套出真实公网 IP：建议 about:config 设 media.peerconnection.enabled = false 或装 Disable WebRTC'
+            Mark '提醒' "$name 未关闭 WebRTC" '请核实 STUN 出口。若无需网页通话，可将 media.peerconnection.enabled 设为 false'
         }
     }
-    function Check-ClockSkew($traceObj) {
-        [double]$cfTs = 0
-        if ($traceObj -and $traceObj.ts -and [double]::TryParse($traceObj.ts, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$cfTs)) {
-            $skew = [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$cfTs)
-            if ($skew -gt 60) { Mark '失败' '系统时间准确' "本机与标准时间相差 $skew 秒，会导致加密 DNS（DoH）和代理节点握手失败，请检查系统自动对时" }
-            else { Mark '通过' '系统时间准确' "误差 $skew 秒" }
+    # 仅识别脚本生成的块式 YAML 与 Verge 写出的顶格列表。格式不明时不能确认规则。
+    function Get-RuleList([string]$yaml) {
+        $blocks = [regex]::Matches(($yaml + "`n"), '(?m)^rules:[ \t]*(?:#[^\r\n]*)?\r?\n((?:(?:[ \t#-][^\r\n]*)?\r?\n)*)')
+        if ($blocks.Count -ne 1) { return }
+        foreach ($line in ($blocks[0].Groups[1].Value -split "`n")) {
+            if ($line -match '^\s*-\s+(.+)$') { Unquote-Yaml $Matches[1] }
         }
     }
-    function Trace([string]$u) { $t = curl.exe -s -m 15 $u; if ($t) { $h = @{}; foreach ($l in ($t -split "`n")) { if ($l -match '^(ip|loc|ts)=(.*)$') { $h[$Matches[1]] = $Matches[2].Trim() } }; return $h }; return $null }
-    $dev = Select-String -LiteralPath (Join-Path $VergeDir 'config.yaml') -Pattern '^  device:\s*(\S+)' | Select-Object -First 1
-    $tunName = if ($dev) { $dev.Matches[0].Groups[1].Value } else { 'Mihomo' }
-    $tun = Get-NetAdapter -Name $tunName -ErrorAction SilentlyContinue
-    $tunOn = $tun -and $tun.Status -eq 'Up'
+    function Check-Listener([string]$what, [int]$port, [string]$protocol) {
+        $listeners = if ($protocol -eq 'TCP') {
+            @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+        } else {
+            @(Get-NetUDPEndpoint -LocalPort $port -ErrorAction SilentlyContinue)
+        }
+        $label = "$what $protocol $port"
+        if (-not $listeners) { Mark '失败' $label '未发现监听或无权读取，无法确认绑定范围' }
+        elseif ($listeners | Where-Object { $_.LocalAddress -notin '127.0.0.1', '::1', '::ffff:127.0.0.1' }) {
+            Mark '失败' $label '发现通配地址或非回环绑定，请检查端口占用与局域网共享设置'
+        } else { Mark '通过' $label '仅见回环地址监听' }
+    }
+    Say ''
+    Say '本地检查，不向网站或 DNS 服务器发出测试请求。配置文件不代表内核已加载。' 'Cyan'
+    $cfgFile = Join-Path $VergeDir 'config.yaml'
+    $mergedFile = Join-Path $VergeDir 'clash-verge.yaml'
+    $cfgText = if (Test-Path -LiteralPath $cfgFile) { Read-Text $cfgFile } else { '' }
+    $mergedText = if (Test-Path -LiteralPath $mergedFile) { Read-Text $mergedFile } else { '' }
+    $gameAccelCfg = (Test-Path (Join-Path $VergeDir 'profiles\Merge.yaml')) -and ((Read-Text (Join-Path $VergeDir 'profiles\Merge.yaml')) -match '(?m)^# setup-clash-ai game-accel:[ \t]*true\b')
+    $tunSection = ''
+    foreach ($file in 'config.yaml', 'clash-verge.yaml') {
+        $yaml = if ($file -eq 'config.yaml') { $cfgText } else { $mergedText }
+        if (-not $yaml) { $tunSection = ''; Mark '失败' $file '文件缺失或为空，无法核对配置'; continue }
+        foreach ($key in 'mode', 'allow-lan') {
+            $want = if ($key -eq 'mode') { 'rule' } else { 'false' }
+            $values = [regex]::Matches($yaml, "(?m)^$($key):[ \t]*([^\r\n]*)")
+            if ($values.Count -eq 1 -and (Unquote-Yaml $values[0].Groups[1].Value) -eq $want) {
+                Mark '通过' "$file $key" $want
+            } else { Mark '失败' "$file $key" "缺失、重复或不是 $want，请检查规则模式及局域网共享" }
+        }
+        $tunSection = [regex]::Match(($yaml + "`n"), '(?m)^tun:[ \t]*\r?\n((?:(?:[ \t#][^\r\n]*)?\r?\n)*)').Groups[1].Value
+        $strict = [regex]::Matches($tunSection, '(?m)^  strict-route:[ \t]*(true|false)[ \t]*(?:#[^\r\n]*)?\r?$')
+        if ($strict.Count -eq 1 -and $strict[0].Groups[1].Value -eq 'true') {
+            Mark '通过' "$file strict-route" 'true'
+        } elseif ($gameAccelCfg -and $strict.Count -eq 1) {
+            Mark '提醒' "$file strict-route" '游戏兼容模式已关闭严格路由，多网卡 DNS 防漏能力降低'
+        } else { Mark '失败' "$file strict-route" '日常配置未能确认严格路由为 true，多网卡 DNS 可能绕过 TUN' }
+    }
+    if ($mergedText -match '(?m)^mixed-port:[ \t]*(\d{1,5})[ \t]*(?:#[^\r\n]*)?\r?$' -and [int]$Matches[1] -ge 1 -and [int]$Matches[1] -le 65535) {
+        $port = [int]$Matches[1]
+        foreach ($protocol in 'TCP','UDP') { Check-Listener '混合代理' $port $protocol }
+    } else { Mark '失败' '混合代理' '无法从 clash-verge.yaml 确定 mixed-port' }
+    Check-Listener 'DNS' 1053 'UDP'
+    $tunName = if ($cfgText -match '(?m)^  device:[ \t]*(\S[^\r\n]*)') { Unquote-Yaml $Matches[1] } else { 'Mihomo' }
+    $tun = Get-NetAdapter -Name $tunName -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $tunName -and $_.Status -eq 'Up' }
+    if ($tun -and $tunSection -match '(?m)^  enable:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$') {
+        Mark '通过' 'TUN 网卡与合并配置' '网卡已启用，合并文件中 tun.enable 为 true'
+    } else { Mark '失败' 'TUN 网卡与合并配置' '网卡未就绪或合并文件未明确开启 TUN' }
     $de = Get-DualExitState
     $defIf = $null
     if ($de) { $defIf = if ($de.Default) { $de.Default } else { (Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.Name -ne $de.Clash } | Select-Object -First 1).Name } }
@@ -1382,102 +1549,69 @@ function Invoke-Verify {
     $curMatch = Select-String -LiteralPath (Join-Path $VergeDir 'profiles.yaml') -Pattern '^current:\s*(\S+)' | Select-Object -First 1
     $curUid = if ($curMatch) { $curMatch.Matches[0].Groups[1].Value } else { '' }
     $curSub = if ($curUid) { Get-Subscriptions | Where-Object { $_.Uid -eq $curUid } | Select-Object -First 1 } else { $null }
-    $curText = if ($curSub -and $curSub.File -and (Test-Path "$VergeDir\profiles\$($curSub.File)")) { Read-Text "$VergeDir\profiles\$($curSub.File)" } else { '' }
+    $curPath = if ($curSub -and $curSub.File) { Get-ProfileFilePath $curSub.File } else { '' }
+    $curText = if ($curPath -and (Test-Path -LiteralPath $curPath -PathType Leaf)) { Read-Text $curPath } else { '' }
     $isCombined = $curText.StartsWith($ProfileMarker)
     $isSafeDirect = $curText.StartsWith($SafeDirectMarker)
-    Say ''
-    Say ("TUN：{0}；当前配置：{1}；双出口：{2}" -f $(if ($tunOn) { '开' } else { '关' }), $(if ($curSub -and $curSub.Name) { $curSub.Name } elseif ($curUid) { $curUid } else { '未知' }), $dualText) 'Cyan'
+    Say ("订阅页配置：{0}；双出口设置：{1}" -f $(if ($curSub -and $curSub.Name) { $curSub.Name } else { '未知' }), $dualText) 'Cyan'
     if (-not $isCombined -and -not $isSafeDirect) {
-        Mark '失败' '当前启用的配置' ("当前是「{0}」，不是「组合配置」或「安全直连」，分流与防泄露规则未生效：请到订阅页启用「组合配置」" -f $(if ($curSub -and $curSub.Name) { $curSub.Name } else { $curUid }))
-    }
-    if (-not $isSafeDirect) {
-        $claudeNow = Get-MihomoGroupNow 'Claude'
-        if ($claudeNow) {
-            if ($claudeNow -eq 'REJECT') { Mark '失败' 'Claude 专属组选的节点' 'Claude 组还停在「拒绝」：到 Clash Verge 代理页给 Claude 组选一个链式落地节点' }
-            else { Mark '信息' 'Claude 专属组选的节点' $claudeNow }
-        }
-        foreach ($fg in '链式前置', 'Claude 前置入口') {
-            $fgNow = Get-MihomoGroupNow $fg
-            if ($fgNow) {
-                if ($fgNow -eq 'REJECT') { Mark '失败' "「$fg」选的中转节点" "「$fg」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点" }
-                else { Mark '信息' "「$fg」选的中转节点" $fgNow }
-            }
-        }
-        $aiNow = Get-MihomoGroupNow 'AI'
-        if (-not $aiNow) { Mark '跳过' 'AI 组选的节点' '读不到：Clash 没在运行，或者当前配置不是「组合配置」' }
-        elseif ($aiNow -eq 'REJECT') { Mark '失败' 'AI 组选的节点' 'AI 组还停在「拒绝」：到 Clash Verge 的代理页给 AI 组选一个节点' }
-        else { Mark '信息' 'AI 组选的节点' $aiNow }
-        $otherNow = Get-MihomoGroupNow '其他'
-        if ($otherNow) { Mark '信息' '「其他」组选的节点' $otherNow }
-    }
-    if ($tunOn) {
-        if ($isSafeDirect) {
-            if (-not (Trace 'https://claude.ai/cdn-cgi/trace')) { Mark '通过' '安全直连已拦截 AI（claude.ai）' '连接已拒绝，未用真实 IP 发出' }
-            else { Mark '失败' '安全直连未拦住 AI' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式' }
-            if (-not (curl.exe -sI -m 8 https://withpersona.com/)) { Mark '通过' '安全直连已拦截 KYC（withpersona.com）' '连接已拒绝，未用真实 IP 发出' }
-            else { Mark '失败' '安全直连未拦住 KYC' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式' }
-            if (-not (curl.exe -sI -m 8 https://www.google.com/generate_204)) { Mark '通过' '安全直连已拦截 Google' '连接已拒绝，未用真实 IP 发出' }
-            else { Mark '失败' '安全直连未拦住 Google' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式' }
-            $d = curl.exe -s -m 12 https://myip.ipip.net
-            if ($d) { Mark '通过' '其余网站与国内必应正常直连' ($d.Trim()) } else { Mark '失败' '其余网站正常直连' '没有响应' }
-        } else {
-            $watchAll = $de -and $de.Mode -eq 'all' -and $defIf
-            $before = if ($watchAll) { (Get-NetAdapterStatistics -Name $defIf).SentBytes } else { 0 }
-            $c = Trace 'https://claude.ai/cdn-cgi/trace'
-            if (-not $c) { Mark '失败' 'Claude 走 AI 节点' '没有响应：AI 组是不是还停在「拒绝」？' }
-            elseif ($c.loc -in 'CN', 'HK', 'MO', 'RU', 'IR', 'KP') { Mark '失败' 'Claude 走 AI 节点' "出口 $($c.ip) 在 $($c.loc)，这个地区不支持 AI" }
-            else { Mark '通过' 'Claude 走 AI 节点' "出口 $($c.ip)，地区 $($c.loc)" }
-            $cfChal = Trace 'https://challenges.cloudflare.com/cdn-cgi/trace'
-            if (-not $cfChal) { Mark '失败' 'Cloudflare 验证码走 AI 节点' '没有响应：AI 组是不是还停在「拒绝」？' }
-            elseif ($cfChal.loc -in 'CN', 'HK', 'MO', 'RU', 'IR', 'KP') { Mark '失败' 'Cloudflare 验证码走 AI 节点' "出口 $($cfChal.ip) 在 $($cfChal.loc)，未走支持 AI 的节点" }
-            else { Mark '通过' 'Cloudflare 验证码走 AI 节点' "出口 $($cfChal.ip)，地区 $($cfChal.loc)" }
-            # Google 全系（包括 Gemini、AI Studio、YouTube、登录等）全部走 AI 层
-            $yt = (curl.exe -s -m 15 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130 Safari/537.36' -H 'Accept-Language: en-US' https://www.youtube.com/) -join ''
-            $gl = [regex]::Match($yt, '"GL":"([A-Z]{2})"').Groups[1].Value
-            if (-not $gl) { Mark '跳过' 'Google 认定的地区' '没取到（YouTube 没有响应）' }
-            elseif ($gl -in 'CN', 'HK', 'MO') { Mark '失败' 'Google 认定的地区' "Google 认为你在 $gl，Gemini 等 Google AI 可能用不了：给 AI 组换一个未被 Google 送中的节点" }
-            else { Mark '通过' 'Google 认定的地区' "$gl（Google 全系均走 AI 层）" }
-            $o = Trace 'https://www.cloudflare.com/cdn-cgi/trace'
-            if ($o) { Mark '信息' '其他网站的出口' "$($o.ip)，地区 $($o.loc)（应是「其他」层所选节点）"; Check-ClockSkew $o } else { Mark '失败' '其他网站的出口' '没有响应' }
-            $d = curl.exe -s -m 12 https://myip.ipip.net
-            if ($d) { Mark '信息' '国内网站直连' ($d.Trim()) } else { Mark '失败' '国内网站直连' '没有响应' }
-            $a = Resolve-DnsName claude.ai -Type A -Server 223.5.5.5 -DnsOnly -QuickTimeout -ErrorAction SilentlyContinue | Where-Object Type -eq 'A' | Select-Object -First 1
-            if ($a -and $a.IPAddress -like '198.18.*') { Mark '通过' 'DNS 被 Clash 接管' "外部 DNS 查询拿到假 IP $($a.IPAddress)" } else { Mark '失败' 'DNS 被 Clash 接管' "拿到的是 $($a.IPAddress)" }
-            $w = Resolve-DnsName whoami.ds.akahelp.net -Type TXT -DnsOnly -ErrorAction SilentlyContinue | Where-Object Type -eq 'TXT' | ForEach-Object { $_.Strings -join ' ' }
-            if ($w) { Mark '信息' 'Clash 自己的境外查询出口' (($w | Where-Object { $_ -match '^ecs' }) -join ' ') } else { Mark '跳过' 'Clash 自己的境外查询出口' '查询没有返回' }
-            if ($watchAll) {
-                $sent = (Get-NetAdapterStatistics -Name $defIf).SentBytes - $before
-                if ($sent -lt 64KB) { Mark '通过' "默认出口（$defIf）基本不发数据" ("测试期间只发出 {0:N1} KB" -f ($sent / 1KB)) } else { Mark '失败' "默认出口（$defIf）基本不发数据" ("测试期间发出 {0:N1} KB" -f ($sent / 1KB)) }
-            }
-            if ($de -and $de.Mode -eq 'split' -and $defIf) { Test-SplitExit $de.Clash $defIf }
-        }
+        Mark '失败' '当前配置' '未找到脚本的组合配置或安全直连标记'
     } else {
-        Mark '跳过' 'Claude / DNS 相关检查' 'TUN 关着时这些请求会直连出去，所以不测；打开 TUN 后再运行一次 -Verify'
-        $o = Trace 'https://www.cloudflare.com/cdn-cgi/trace'
-        if ($o) { Mark '信息' 'TUN 关时的出口' "$($o.ip)，地区 $($o.loc)（应是本地网络）"; Check-ClockSkew $o }
-        if ($de) {
-            $r = Find-NetRoute -RemoteIPAddress 1.1.1.1 -ErrorAction SilentlyContinue | Where-Object DestinationPrefix | Select-Object -First 1
-            $good = $r -and $(if ($defIf) { $r.InterfaceAlias -eq $defIf } else { $r.InterfaceAlias -ne $de.Clash })
-            if ($good) { Mark '通过' "TUN 关时走默认出口（$defIf）" "系统选 $($r.InterfaceAlias)" } else { Mark '失败' "TUN 关时走默认出口（$defIf）" "系统选 $($r.InterfaceAlias)" }
+        # 对照内嵌模板检查从第一条到敏感规则末尾的顺序和目标，避免前插 MATCH 或同名校园定制版误判。
+        $claudeTarget = if ($curText -match '(?m)^  - name: Claude[ \t]*\r?$') { 'Claude' } else { 'AI' }
+        $ruleTemplate = if ($isSafeDirect) {
+            $safeTarget = if ($curText -match '(?m)^  - name: 直连[ \t]*\r?$') { '直连' } else { 'DIRECT' }
+            $SafeTemplate.Replace('{{SAFE_TARGET}}', $safeTarget)
+        } else { $Template.Replace('{{CLAUDE_TARGET}}', $claudeTarget) }
+        $expected = @(Get-RuleList $ruleTemplate)
+        $last = if ($isSafeDirect) { 'IP-ASN,399358,REJECT,no-resolve' } else { 'GEOIP,google,AI,no-resolve' }
+        $end = [array]::IndexOf($expected, $last)
+        $actual = @(Get-RuleList $curText)
+        $mergedRules = @(Get-RuleList $mergedText)
+        if ($end -lt 0 -or $actual.Count -le $end -or ($actual[0..$end] -join "`n") -cne ($expected[0..$end] -join "`n")) {
+            Mark '失败' '敏感规则顺序与目标' '与当前模板不符，定制版和旧版需分别核对'
+        } else { Mark '通过' '订阅文件的敏感规则顺序与目标' '与当前模板一致' }
+        if (-not $actual.Count -or ($actual -join "`n") -cne ($mergedRules -join "`n")) {
+            Mark '失败' '合并文件规则列表' '无法确认与当前订阅一致，请检查覆写或重新激活配置'
+        } else { Mark '通过' '合并文件规则列表' '与当前订阅一致' }
+        if ($isSafeDirect -and $curText -notmatch '(?m)^  - name: GLOBAL\r?\n    type: select\r?\n    proxies: \[REJECT\][ \t]*\r?$') {
+            Mark '失败' '安全直连 GLOBAL' '未确认组内仅有 REJECT，请更新配置'
+        }
+        foreach ($cn in (Get-ExistingChainNodes $curPath)) {
+            if (Test-UnsafeProxyCertificate ($cn.Yaml -split "`n")) {
+                Mark '失败' '链式落地节点 TLS 校验' "独享落地节点 $($cn.Name) 跳过了证书校验，请更换为有效证书节点"
+            }
         }
     }
+    if ($isCombined) {
+        foreach ($file in '订阅文件', '合并文件') {
+            $yaml = if ($file -eq '订阅文件') { $curText } else { $mergedText }
+            $dnsBlock = [regex]::Match($yaml, '(?ms)^dns:[ \t]*\r?\n(.*?)(?=^[^ \t#\r\n-]|\z)').Groups[1].Value
+            if ($dnsBlock -cmatch '(?m)^[ \t]*[^#\s][^\r\n]*/dns-query#DNS(?=[''"\s,\]&]|$)') {
+                if ($yaml -cmatch '(?m)^[ \t]*(?:-[ \t]+)?name:[ \t]*[''"]?DNS[''"]?[ \t]*(?:#.*)?\r?$') {
+                    Mark '提醒' "$file DNS" '仍引用旧版独立 DNS 组。完整重新生成并激活组合配置后，普通境外解析跟随「其他」。'
+                } else { Mark '失败' "$file DNS" '存在旧版 DNS 引用，未找到对应组或节点，请检查配置。' }
+            }
+        }
+        foreach ($group in 'AI', 'Claude', '链式前置', 'Claude 前置入口', '其他') {
+            if ($group -notin 'AI', '其他' -and $curText -notmatch "(?m)^  - name: $group[ \t]*\r?$") { continue }
+            $now = Get-MihomoGroupNow $group
+            if (-not $now) { Mark '跳过' "内核「$group」当前选择" '本地管道未返回选择，无法确认' }
+            elseif ($now -in 'DIRECT','PASS','REJECT','REJECT-DROP') { Mark '失败' "内核「$group」当前选择" "$now，未选可用代理" }
+            else { Mark '信息' "内核「$group」当前选择" $now }
+        }
+    }
+    if (-not $tun -and $de) {
+        $r = Find-NetRoute -RemoteIPAddress 1.1.1.1 -ErrorAction SilentlyContinue | Where-Object DestinationPrefix | Select-Object -First 1
+        if ($r) { Mark '信息' 'TUN 关闭时系统路由选择' $r.InterfaceAlias }
+    }
+    Mark '跳过' '实际拦截、DNS 路径和出口 IP' '未验证，未采集本机拒绝记录或授权出口证据，无法判定'
     # 组合配置只走 IPv4：物理网卡上有公网 IPv6 时，IPv6 流量和网页的 WebRTC 可能绕过 Clash
     $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object Name)
     $v6 = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -match '^[23]' -and $phys -contains $_.InterfaceAlias })
-    if ($v6.Count) { Mark '失败' '没有绕过 Clash 的 IPv6' ("{0} 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它：Disable-NetAdapterBinding -Name '{0}' -ComponentID ms_tcpip6" -f $v6[0].InterfaceAlias) }
-    else { Mark '通过' '没有绕过 Clash 的 IPv6' '物理网卡上都没有公网 IPv6' }
-    $u = @(Get-NetUDPEndpoint -LocalPort 1053 -ErrorAction SilentlyContinue)
-    if ($u.Count -eq 0) { Mark '跳过' 'DNS 只监听本机' 'Clash 没在运行' }
-    elseif (@($u | Where-Object { $_.LocalAddress -ne '127.0.0.1' }).Count -eq 0) { Mark '通过' 'DNS 只监听本机' '只有 127.0.0.1:1053' }
-    else { Mark '失败' 'DNS 只监听本机' (($u | ForEach-Object LocalAddress) -join ', ') }
-    if (Test-Path (Join-Path $VergeDir 'config.yaml')) {
-        $cfgText = Read-Text (Join-Path $VergeDir 'config.yaml')
-        if ($cfgText -match '(?m)^mode:\s*(\S+)') {
-            $mVal = $Matches[1].Trim("'").Trim('"')
-            if ($mVal -eq 'direct') { Mark '失败' 'Clash 运行模式' '当前处于「直连（direct）」模式，所有分流与防泄露规则均被跳过！请切回「规则（rule）」模式' }
-            elseif ($mVal -eq 'global') { Mark '提醒' 'Clash 运行模式' '当前处于「全局（global）」模式，国内网站也会走代理；日常建议保持「规则（rule）」模式' }
-            else { Mark '通过' 'Clash 运行模式' "$mVal（规则模式）" }
-        }
+    if ($v6.Count) { Mark '失败' '物理网卡公网 IPv6 地址' ("{0} 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它：Disable-NetAdapterBinding -Name '{0}' -ComponentID ms_tcpip6" -f $v6[0].InterfaceAlias) }
+    else { Mark '通过' '物理网卡公网 IPv6 地址' '未检出公网 IPv6 地址' }
+    if ($cfgText) {
         if ($cfgText -match '(?m)^  stack:\s*(\S+)') {
             $stVal = $Matches[1].Trim("'").Trim('"')
             if ($stVal -notin 'system', 'gvisor', 'mixed') {
@@ -1487,13 +1621,6 @@ function Invoke-Verify {
             } else {
                 Mark '通过' 'Windows TUN 协议栈' $stVal
             }
-        }
-        $strictTrue = ($cfgText -match '(?m)^  strict-route:\s*true\b')
-        $accelRunning = @(Get-Process -Name 'leishenSdk', 'leigod', 'uu', 'uupersistent' -ErrorAction SilentlyContinue)
-        $wfpDrv = Get-Service -Name 'nfwfp' -ErrorAction SilentlyContinue
-        $gameAccelCfg = (Test-Path (Join-Path $VergeDir 'profiles\Merge.yaml')) -and ((Read-Text (Join-Path $VergeDir 'profiles\Merge.yaml')) -match '(?m)^# setup-clash-ai game-accel:\s*true\b')
-        if ($strictTrue -and ($accelRunning.Count -gt 0 -or ($wfpDrv -and $wfpDrv.Status -eq 'Running') -or $gameAccelCfg)) {
-            Mark '提醒' '网游加速器与 TUN strict-route 冲突' '检测到加速器（或已启用游戏兼容配置）且 strict-route 为 true：WFP 内核过滤互掐会导致联机报 Permission denied: getsockopt，建议加 -GameAccel 重跑脚本将 strict-route 设为 false'
         }
         if ($cfgText -match 'tcp://any:53') {
             Mark '通过' 'TUN DNS 劫持含 TCP 53' 'any:53 + tcp://any:53'
@@ -1526,9 +1653,9 @@ function Invoke-Verify {
     }
     $ieProxy = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
     if ($ieProxy -and $ieProxy.ProxyEnable -eq 1) {
-        Mark '提醒' 'Windows 系统代理残留' "系统代理仍开着（$($ieProxy.ProxyServer)），纯 TUN 模式下建议到系统代理设置里关掉，防残留旧端口断网"
+        Mark '提醒' 'Windows 系统代理残留' "系统代理仍开着，纯 TUN 模式下建议到系统代理设置里关掉，防残留旧端口断网"
     }
-    $envProxies = @(foreach ($ev in 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY') { $v = [Environment]::GetEnvironmentVariable($ev); if ($v) { "$ev=$v" } })
+    $envProxies = @(foreach ($ev in 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY') { $v = [Environment]::GetEnvironmentVariable($ev); if ($v) { $ev } })
     if ($envProxies.Count) {
         Mark '提醒' '环境变量代理残留' ("检测到 {0}，纯 TUN 模式下可能导致命令行或客户端连不上旧端口" -f ($envProxies -join '；'))
     }
@@ -1562,24 +1689,32 @@ function Invoke-Verify {
         Mark '提醒' '扩展脚本或局部覆写' ("检测到 {0} 含有自定义内容；若代理页残留死节点或规则异常，请右键配置检查扩展脚本/扩展配置" -f ($ovHits -join '、'))
     }
     if ($isCombined -and $curSub -and $curSub.File) {
-        $combPath = Join-Path $VergeDir "profiles\$($curSub.File)"
-        $combMtime = (Get-Item -LiteralPath $combPath).LastWriteTimeUtc
+        # 按生成器的缩进读取每个 provider，不使用文件时间判断节点是否同步。
+        $normalized = $curText.Replace("`r`n", "`n") + "`n"
+        $sources = [regex]::Matches($normalized, '(?m)^    # setup-clash-ai source-file:[ \t]*(\S+)[ \t]*$')
+        $payloads = [regex]::Matches($normalized, '(?m)^    # setup-clash-ai source-file:[ \t]*(\S+)[ \t]*\n(?:    (?!payload:)[^\n]*\n)*    payload:\n((?:      [^\n]*\n)+)')
+        if (-not $sources.Count -or $payloads.Count -ne $sources.Count) {
+            Mark '失败' '内联订阅格式' '无法识别全部订阅来源和节点块，请重新生成组合配置'
+        }
         $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        foreach ($m in [regex]::Matches($curText, '(?m)^    # setup-clash-ai source-file:\s*(\S+)\r?$')) {
+        foreach ($m in $payloads) {
             $srcFile = $m.Groups[1].Value
-            $srcPath = Join-Path $VergeDir "profiles\$srcFile"
-            if (-not (Test-Path -LiteralPath $srcPath)) {
-                Mark '提醒' '订阅源文件缺失' "找不到 $srcFile（可能删除或重新导入过该订阅），下次换节点需完整重跑一次 .\Setup-ClashAI.ps1"
+            $sItem = $allSubs | Where-Object { $_.File -eq $srcFile } | Select-Object -First 1
+            if (-not $sItem -or $srcFile -match '[\\/:*?<>|"]' -or $srcFile -in '.', '..') {
+                Mark '失败' '订阅源文件' '未在订阅列表找到有效的源文件，请重新生成组合配置'
                 continue
             }
-            $sItem = $allSubs | Where-Object { $_.File -eq $srcFile } | Select-Object -First 1
-            $sName = if ($sItem -and $sItem.Name) { $sItem.Name } else { $srcFile }
+            $sName = if ($sItem.Name) { $sItem.Name } else { $srcFile }
+            try { $wanted = Get-ProxiesPayload $srcFile } catch { $wanted = '' }
+            if (-not $wanted) {
+                Mark '失败' '订阅节点内容' "订阅「$sName」缺失、不可读或没有可用节点"
+            } elseif (-not [string]::Equals($m.Groups[2].Value.TrimEnd("`n"), $wanted.Replace("`r`n", "`n").TrimEnd("`n"), [StringComparison]::Ordinal)) {
+                Mark '失败' '订阅节点内容' "订阅「$sName」的节点内容或格式不同，运行 -UpdateNodes 后重新激活"
+            } else { Mark '通过' '订阅节点内容' "订阅「$sName」与生成器筛选结果一致" }
             [int64]$sUpd = 0
             if ($sItem -and [int64]::TryParse([string]$sItem.Updated, [ref]$sUpd) -and $sUpd -gt 0 -and ($nowEpoch - $sUpd) -ge 1209600) {
                 $days = [int][Math]::Floor(($nowEpoch - $sUpd) / 86400)
                 Mark '提醒' '机场订阅长期未更新' "订阅「$sName」已 $days 天未更新成功，请到订阅页点更新检查订阅链接是否失效（更新后运行 .\Setup-ClashAI.ps1 -UpdateNodes 同步）"
-            } elseif ((Get-Item -LiteralPath $srcPath).LastWriteTimeUtc -gt $combMtime.AddSeconds(5)) {
-                Mark '提醒' '订阅有新节点未同步' "订阅「$sName」更新过节点，运行 .\Setup-ClashAI.ps1 -UpdateNodes 可将最新节点同步进组合配置"
             }
         }
     }
@@ -1589,7 +1724,7 @@ function Invoke-Verify {
     Check-GeckoBrowser 'Firefox' @("$env:APPDATA\Mozilla\Firefox\Profiles")
     Check-GeckoBrowser 'Zen Browser' @("$env:APPDATA\zen\Profiles")
     Say ''
-    Say "通过 $script:ok 项，失败 $script:bad 项。失效保护需要手动测：AI 组临时选「拒绝」，claude.ai 应该打不开。" $(if ($script:bad) { 'Red' } else { 'Green' })
+    Say "本地检查通过 $script:ok 项，失败 $script:bad 项。实际拦截与出口仍未验证。" $(if ($script:bad) { 'Red' } else { 'Yellow' })
     return ($script:bad -eq 0)
 }
 
@@ -1607,6 +1742,8 @@ try {
     if (-not (Test-Path (Join-Path $VergeDir 'profiles.yaml'))) {
         throw "找不到 Clash Verge 的配置目录 $VergeDir。请先安装 Clash Verge Rev 并至少打开一次；用别的管理员账户运行也会这样。"
     }
+    if ($DryRun -and $UpdateNodes) { throw '-DryRun 与 -UpdateNodes 不能同时使用。' }
+    if ($ClashDir) { $SkipSystem = $true }
     if ($Verify) { $vOk = Invoke-Verify; Pause-End; if (-not $vOk) { exit 1 }; return }
     if ($UpdateNodes) {
         Invoke-UpdateNodes
@@ -1734,7 +1871,9 @@ try {
     $existingCombPath = Find-CombinedProfilePath
     $existingChains = @(Get-ExistingChainNodes $existingCombPath '链式前置')
     if (-not $PSBoundParameters.ContainsKey('ChainNodes')) {
-        if (-not $Yes) {
+        if ($Yes -and $existingChains.Count -gt 0) {
+            $ChainNodes = 'keep'
+        } elseif (-not $Yes) {
             Say ''
             Say '链式代理（可选进阶）：有自建 VPS 或独享静态住宅节点时，可借机场节点做高速前置中转（dialer-proxy），目标网站看到的始终是独享落地 IP。'
             if ($existingChains.Count -gt 0) {
@@ -1746,6 +1885,8 @@ try {
         }
     }
     $resolvedChains = @(Resolve-ChainNodes $ChainNodes $existingCombPath)
+    if ($Yes -and -not $PSBoundParameters.ContainsKey('ChainNodes') -and $existingCombPath -and
+        -not $resolvedChains.Count -and (Read-Text $existingCombPath) -match 'dialer-proxy\s*:') { throw '未安全识别旧链，请检查后显式指定 -ChainNodes。' }
     $enableClaudeGroup = $false
     if ($resolvedChains.Count -gt 0) {
         if ($ClaudeGroup -eq 'on') { $enableClaudeGroup = $true }
@@ -1788,25 +1929,25 @@ try {
     $adProxies = if ($AdBlock -eq 'on') { '[REJECT, PASS]' } else { '[PASS, REJECT]' }
     if ($DualExit -eq 'split') {
         $splitProxyItems = "  - name: 直连-默认`n    type: direct`n    interface-name: $(YQ $DefaultAdapter)`n  - name: 直连-备用`n    type: direct`n    interface-name: $(YQ $ClashAdapter)`n"
-        $splitGroup = "  # 直连层：优先走默认出口，拔线或断外网后 15 秒内自动切到备用网卡，恢复后自动切回。`n  - name: 直连`n    type: fallback`n    lazy: false`n    proxies: [直连-默认, 直连-备用]`n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'`n    expected-status: 200`n    interval: 15`n"
+        $splitGroup = "  # 直连层：优先走默认出口，按需低频复查，Windows 可配合网卡事件触发提前检查。`n  - name: 直连`n    type: fallback`n    lazy: true`n    proxies: [直连-默认, 直连-备用]`n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'`n    expected-status: 200`n    interval: 120`n"
         $directTarget = '直连'
         $proxyDns = "['https://223.5.5.5/dns-query#直连-备用', 'https://1.12.12.12/dns-query#直连-备用']"
         $directDns = "['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        $privateDns = "$(YQ "$LanDns#直连"), 'https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连'"
+        $privateDns = "$(YQ "$LanDns#直连")"
     } elseif ($DualExit -eq 'all') {
         $splitProxyItems = ''
         $splitGroup = ''
         $directTarget = 'DIRECT'
         $proxyDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $directDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
-        $privateDns = "$(YQ $LanDns), 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
+        $privateDns = "$(YQ $LanDns)"
     } else {
         $splitProxyItems = ''
         $splitGroup = ''
         $directTarget = 'DIRECT'
         $proxyDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $directDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
-        $privateDns = "'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
+        $privateDns = "'system'"
     }
     $chainProxyItems = if ($resolvedChains.Count -gt 0) { (($resolvedChains | ForEach-Object Yaml) -join "`n") + "`n" } else { '' }
     if ($splitProxyItems -or $chainProxyItems) {
@@ -1818,7 +1959,7 @@ try {
         $qChainNames = ($resolvedChains | ForEach-Object { YQ $_.Name }) -join ', '
         $frontGrp = "  # 链式前置入口：选一个高速机场节点给独享落地节点做中转（目标网站看到的仍是独享落地 IP；首项 REJECT 防漏）。`n  - name: 链式前置`n    type: select`n    proxies: [REJECT]`n    use: $use`n"
         if ($enableClaudeGroup) {
-            $claudeGrp = "  # Claude 独占锁死组：仅允许走指定的链式独享落地节点或 REJECT，绝不回退到共享机场节点。`n  - name: Claude`n    type: select`n    proxies: [$qChainNames, REJECT]`n"
+            $claudeGrp = "  # Claude 独占锁死组：仅允许走指定的链式独享落地节点或 REJECT，绝不回退到共享机场节点。`n  - name: Claude`n    type: select`n    proxies: [REJECT, $qChainNames]`n"
             $chainGroups = $claudeGrp + $frontGrp
             $aiProxies = "[REJECT, Claude, $qChainNames]"
             $claudeTarget = 'Claude'
@@ -1834,7 +1975,7 @@ try {
     }
     if ($GameAccel) {
         $gameGroup = "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。`n  - name: 游戏防串流`n    type: select`n    proxies: [REJECT, $directTarget]`n"
-        $gameRules = "  # 游戏防串流：加速器漏钩或忘开时拦下游戏连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。`n  - DST-PORT,25565,游戏防串流`n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流`n"
+        $gameRules = "  # 海外游戏防串流：加速器漏钩或忘开时拦下非国内/局域网的海外 MC / Hypixel 连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。`n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流`n  - DST-PORT,25565,游戏防串流`n"
     } else {
         $gameGroup = ''
         $gameRules = ''
@@ -1847,48 +1988,55 @@ try {
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     if ($DualExit -ne 'no') {
         $safeProxies = "# 双出口下显式绑定两块网卡的直连出口：无论插着默认出口还是只连着 Clash 出口（例如离开校园网只用普通 Wi-Fi），「直连」组都会自动选能通的那块。`nproxies:`n  - name: 直连-默认`n    type: direct`n    interface-name: $(YQ $DefaultAdapter)`n  - name: 直连-备用`n    type: direct`n    interface-name: $(YQ $ClashAdapter)`n`n"
-        $safeGroup = "  - name: 直连`n    type: fallback`n    lazy: false`n    proxies: [直连-默认, 直连-备用]`n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'`n    expected-status: 200`n    interval: 15`n"
+        $safeGroup = "  - name: 直连`n    type: fallback`n    lazy: true`n    proxies: [直连-默认, 直连-备用]`n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'`n    expected-status: 200`n    interval: 120`n"
         $safeTarget = '直连'
         $safeRuleProxy = "`n    proxy: 直连"
         $safeDns = "['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        $safePrivateDns = "$(YQ "$LanDns#直连"), 'https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连'"
+        $safePrivateDns = "$(YQ "$LanDns#直连")"
     } else {
         $safeProxies = ''
         $safeGroup = ''
         $safeTarget = 'DIRECT'
         $safeRuleProxy = ''
         $safeDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
-        $safePrivateDns = "'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
+        $safePrivateDns = "'system'"
     }
     $safeProfileText = (Expand-Shared $SafeTemplate).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns) + "`n"
 
+    if ($AdBlock -ne 'on') {
+        function Remove-AdBlockRules([string]$t) {
+            $t = [regex]::Replace($t, '(?m)^  (?:- name: 广告拦截|loyal-reject:)\n(?:    [^\n]*\n)+', '')
+            return [regex]::Replace($t, '(?m)^  (?:# 广告开关|- RULE-SET,loyal-reject,)[^\n]*\n', '')
+        }
+        $profileText = Remove-AdBlockRules $profileText
+        $safeProfileText = Remove-AdBlockRules $safeProfileText
+    }
+    if (Test-UnsafeYamlSyntax ($profileText -split "`n")) { throw '检测到无法确定安全的 YAML 合并或转义键。' }
+
     # 用内核检查生成的两份配置
     $mihomo = @("$env:ProgramFiles\Clash Verge\verge-mihomo.exe", "$env:LOCALAPPDATA\Programs\Clash Verge\verge-mihomo.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $checkFile = Join-Path $env:TEMP 'Combined-Profile.check.yaml'
-    $safeCheckFile = Join-Path $env:TEMP 'Safe-Direct.check.yaml'
-    Write-Text $checkFile $profileText
-    Write-Text $safeCheckFile $safeProfileText
-    if ($mihomo) {
+    if (-not $mihomo) { throw '未找到内核，无法安全校验配置。' }
+    $checkDir = Join-Path $env:TEMP ('clash-verify-' + [guid]::NewGuid().ToString('N'))
+    New-PrivateDirectory $checkDir
+    $checkFile = Join-Path $checkDir 'combined.yaml'
+    $safeCheckFile = Join-Path $checkDir 'safe.yaml'
+    try {
+        Write-Text $checkFile $profileText
+        Write-Text $safeCheckFile $safeProfileText
         foreach ($cf in $checkFile, $safeCheckFile) {
             $out = & $mihomo -t -d $VergeDir -f $cf 2>&1 | Out-String
-            if ($out -notmatch 'test is successful') {
-                Remove-Item $checkFile, $safeCheckFile -ErrorAction SilentlyContinue
-                throw "内核检查没通过（$(Split-Path $cf -Leaf)），什么都没改：`n$out"
-            }
+            if ($LASTEXITCODE -ne 0 -or $out -notmatch 'test is successful') { throw '内核校验未通过，未部署。请检查模板和本地规则缓存。' }
         }
-        Say '内核检查通过（组合配置 + 安全直连）。' 'Green'
-    } else { Say '没找到 verge-mihomo.exe，跳过内核检查。' 'Yellow' }
-
-    if ($DryRun) {
-        $preview = Join-Path $env:TEMP 'Combined-Profile.preview.yaml'
-        $safePreview = Join-Path $env:TEMP 'Safe-Direct.preview.yaml'
-        Move-Item $checkFile $preview -Force
-        Move-Item $safeCheckFile $safePreview -Force
-        Say "演练结束，生成的配置在 $preview 和 $safePreview，什么都没改。" 'Green'
-        if ($ExportMobile) { Invoke-ExportMobile $ExportMobile $preview }
-        Pause-End; return
+        if ($DryRun) {
+            if ($ExportMobile) { Invoke-ExportMobile $ExportMobile $checkFile }
+            Say '演练校验通过，未更改桌面配置。' 'Green'
+            Pause-End; return
+        }
+    } finally {
+        [IO.File]::Delete($checkFile)
+        [IO.File]::Delete($safeCheckFile)
+        [IO.Directory]::Delete($checkDir)
     }
-    Remove-Item $checkFile, $safeCheckFile -ErrorAction SilentlyContinue
 
     # 退出 Clash Verge 前先确认 config.yaml 的格式脚本认得，免得白关一次 Clash Verge
     if ((Read-Text "$VergeDir\config.yaml") -match '(?m)^tun:[ \t]*\{[ \t]*[^}\s]') { throw 'config.yaml 里的 tun 是单行写法，脚本没法安全修改：先在 Clash Verge 的 TUN 设置里改一项再改回来（让它重新保存），然后重新运行。什么都没改。' }
@@ -1896,13 +2044,19 @@ try {
     # 预放规则缓存（趁 Clash Verge 还开着、现有代理可用时先下载；缺哪个下哪个，下不到就等 Clash 启动后自己经代理下）
     New-Item -ItemType Directory -Force -Path "$VergeDir\ruleset" | Out-Null
     foreach ($r in $RuleSets) {
+        if ($AdBlock -ne 'on' -and $r.File -eq 'loyal-reject.yaml') { continue }
         $dest = "$VergeDir\ruleset\$($r.File)"
         if ((Test-Path $dest) -and (Get-Item $dest).Length -gt 0) { continue }
         Say "  下载规则集 $($r.File)…"
         foreach ($u in $r.Raw, $r.Cdn) {
-            $code = curl.exe -s -L --connect-timeout 5 -m 25 -o $dest -w '%{http_code}' $u
-            if ($code -eq '200' -and (Test-Path $dest) -and (Get-Item $dest).Length -gt 0) { break }
-            Remove-Item $dest -ErrorAction SilentlyContinue
+            $stageRule = $dest + '.' + [IO.Path]::GetRandomFileName()
+            $code = curl.exe -q -fsSL --proto '=https' --connect-timeout 5 -m 25 -o $stageRule -w '%{http_code}' $u
+            try {
+                if ($LASTEXITCODE -eq 0 -and $code -eq '200' -and (Test-Path -LiteralPath $stageRule) -and (Select-String -LiteralPath $stageRule -Pattern '^payload:\s*$' -Quiet)) {
+                    Move-Item -LiteralPath $stageRule -Destination $dest -Force
+                    break
+                }
+            } finally { [IO.File]::Delete($stageRule) }
         }
         if ((Test-Path $dest) -and (Get-Item $dest).Length -gt 0) { Say '    已下载' } else { Say '    没下到，Clash 启动后会自己经代理下载' 'Yellow' }
     }
@@ -1926,12 +2080,15 @@ try {
     }
 
     # 备份：放在 Clash Verge 配置目录里（profiles.yaml 含订阅链接，留在原来的位置，不散到别处）
-    $backup = Join-Path $VergeDir ('setup-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    New-Item -ItemType Directory -Force -Path $backup, "$backup\profiles" | Out-Null
+    $backup = Join-Path $VergeDir ('setup-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+    New-PrivateDirectory $backup
+    [void][IO.Directory]::CreateDirectory((Join-Path $backup 'profiles'))
     foreach ($f in 'config.yaml', 'verge.yaml', 'profiles.yaml') { if (Test-Path "$VergeDir\$f") { Copy-Item "$VergeDir\$f" $backup } }
     if (Test-Path "$VergeDir\profiles\Merge.yaml") { Copy-Item "$VergeDir\profiles\Merge.yaml" "$backup\profiles" }
-    Get-NetIPInterface | Select-Object InterfaceAlias, AddressFamily, AutomaticMetric, InterfaceMetric | ConvertTo-Json | Set-Content "$backup\network-metrics.json" -Encoding UTF8
-    Get-NetAdapterBinding -ComponentID ms_tcpip6 | Select-Object Name, Enabled | ConvertTo-Json | Set-Content "$backup\ipv6-bindings.json" -Encoding UTF8
+    if (-not $SkipSystem) {
+        Get-NetIPInterface | Select-Object InterfaceAlias, AddressFamily, AutomaticMetric, InterfaceMetric | ConvertTo-Json | Set-Content "$backup\network-metrics.json" -Encoding UTF8
+        Get-NetAdapterBinding -ComponentID ms_tcpip6 | Select-Object Name, Enabled | ConvertTo-Json | Set-Content "$backup\ipv6-bindings.json" -Encoding UTF8
+    }
     Say "已备份到 $backup" 'Green'
 
     # 系统：时区与对时
@@ -2002,6 +2159,7 @@ try {
         $l.InsertRange($t + 1, [string[]]$items)
     }
     Set-TopKey $cfg 'mode' 'rule'
+    Set-TopKey $cfg 'allow-lan' 'false'
     Set-TopKey $cfg 'ipv6' 'false'
     Set-TunKey $cfg 'stack' 'mixed'
     Set-TunKey $cfg 'auto-route' 'true'
@@ -2037,10 +2195,10 @@ try {
     $plines = [System.Collections.Generic.List[string]]([System.IO.File]::ReadAllLines($pPath, [System.Text.Encoding]::UTF8))
     $chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.ToCharArray()
     $allSubs = @(Get-Subscriptions)
-    $existing = $allSubs | Where-Object { $_.Type -eq 'local' -and $_.File -and (Test-Path "$VergeDir\profiles\$($_.File)") -and ((Read-Text "$VergeDir\profiles\$($_.File)").StartsWith($ProfileMarker)) } | Select-Object -First 1
+    $existing = $allSubs | Where-Object { Test-LocalProfileMarker $_ $ProfileMarker } | Select-Object -First 1
     if ($existing) {
         $uid = $existing.Uid; $file = $existing.File
-        Copy-Item "$VergeDir\profiles\$file" "$backup\profiles" -Force
+        Copy-Item -LiteralPath (Get-ProfileFilePath $file) -Destination "$backup\profiles" -Force
         Say "更新已有的组合配置（$file）"
     } else {
         $uid = 'L' + (-join (1..11 | ForEach-Object { $chars | Get-Random }))
@@ -2053,17 +2211,17 @@ try {
         $plines.InsertRange($insertAt, [string[]]$item)
         Say "新建组合配置（$file）"
     }
-    Write-Text "$VergeDir\profiles\$file" $profileText
+    Write-Text (Get-ProfileFilePath $file) $profileText
 
-    $existingSafe = $allSubs | Where-Object { $_.Type -eq 'local' -and $_.File -and (Test-Path "$VergeDir\profiles\$($_.File)") -and ((Read-Text "$VergeDir\profiles\$($_.File)").StartsWith($SafeDirectMarker)) } | Select-Object -First 1
+    $existingSafe = $allSubs | Where-Object { Test-LocalProfileMarker $_ '# 安全直连（由 Setup-ClashAI.ps1 生成）' } | Select-Object -First 1
     if ($existingSafe) {
         $safeUid = $existingSafe.Uid; $safeFile = $existingSafe.File
-        Copy-Item "$VergeDir\profiles\$safeFile" "$backup\profiles" -Force
+        Copy-Item -LiteralPath (Get-ProfileFilePath $safeFile) -Destination "$backup\profiles" -Force
         Say "更新已有的安全直连配置（$safeFile）"
     } else {
         do { $safeUid = 'L' + (-join (1..11 | ForEach-Object { $chars | Get-Random })) } while ($safeUid -eq $uid)
         $safeFile = "$safeUid.yaml"
-        $safeItem = @("- uid: $safeUid", '  type: local', "  name: $SafeDirectName", "  file: $safeFile", '  desc: 纯直连且封死 AI / KYC / Google（保持规则模式与 TUN 开启）', "  updated: $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")
+        $safeItem = @("- uid: $safeUid", '  type: local', "  name: $SafeDirectName", "  file: $safeFile", '  desc: 拒绝规则覆盖的 AI / KYC / Google 请求，其他流量直连（保持规则模式与 TUN 开启）', "  updated: $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")
         $itemsAt = $plines.IndexOf('items:')
         if ($itemsAt -lt 0) { $plines.Add('items:'); $itemsAt = $plines.Count - 1 }
         $insertAt = $plines.Count
@@ -2071,7 +2229,7 @@ try {
         $plines.InsertRange($insertAt, [string[]]$safeItem)
         Say "新建安全直连配置（$safeFile）"
     }
-    Write-Text "$VergeDir\profiles\$safeFile" $safeProfileText
+    Write-Text (Get-ProfileFilePath $safeFile) $safeProfileText
 
     $cur = -1; for ($i = 0; $i -lt $plines.Count; $i++) { if ($plines[$i] -match '^current:') { $cur = $i; break } }
     if ($cur -ge 0) { $plines[$cur] = "current: $uid" } else { $plines.Insert(0, "current: $uid") }
@@ -2103,15 +2261,15 @@ try {
     if ($resolvedChains.Count -gt 0) {
         Say "     已配置链式代理：记得同时在「链式前置」组选一个高速机场中转节点$(if ($enableClaudeGroup) { '，并在「Claude」组确认选好独享落地节点' } else { '' })。" 'Cyan'
     }
-    Say '     「其他」组选日常代理节点即可（Google / Gemini 与 Cloudflare 验证码已归入 AI 组，「其他」组选低倍率或香港节点也不影响 AI）。'
+    Say '     「其他」组选日常代理节点即可（Google / Gemini 与 Cloudflare 验证码按 AI 或独立 Claude 组分流，「其他」组选低倍率或香港节点也不影响 AI）。'
     if (-not $ClashDir -and $tunNow -and $tunNow.Status -eq 'Up') { Say '  3. 确认首页的「虚拟网卡模式」（TUN）开着（现在是开的）。' }
     else { Say '  3. 回首页打开「虚拟网卡模式」（TUN；第一次会要求安装服务）。' }
-    Say '     不使用代理时，在托盘或「订阅」页点一下「安全直连」（保持「规则」模式与 TUN 开启，勿切首页的「直连」模式），即可直连上网并封死 AI / KYC / Google 防泄露。'
+    Say '     不使用代理时，在托盘或「订阅」页点一下「安全直连」（保持「规则」模式与 TUN 开启，勿切首页的「直连」模式），它只拦截匹配拒绝规则的请求。'
     Say '     日后在 Clash Verge 更新了机场订阅时，运行  powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -UpdateNodes  即可同步新节点。'
     Say "  然后运行  powershell -ExecutionPolicy Bypass -File .\Setup-ClashAI.ps1 -Verify  检查。"
-    Say "  浏览器也要关掉 HTTP/3（chrome://flags/#enable-quic → Disabled）和安全 DNS，不然会出现切任何节点都卡或绕过分流。" 'Yellow'
+    Say "  请按需核实浏览器 DNS 和 WebRTC 的出口。遇到 UDP 443 受限导致的延迟时，可测试关闭 HTTP/3。" 'Yellow'
     if ($GameAccel -and ([Environment]::GetEnvironmentVariable('JAVA_TOOL_OPTIONS', 'User') -notmatch 'preferIPv4Stack=true')) {
-        Say "  游戏加速提示：若用雷神等仅监听本地 IPv4 端口的加速器玩 Minecraft（Java 17+ / Lunar Client），如遇连接异常可设用户环境变量 JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true 后重启启动器。" 'Yellow'
+        Say "  游戏加速提示：如有必要仅在游戏启动器设置 JVM 参数 -Djava.net.preferIPv4Stack=true，避免影响其他程序。" 'Yellow'
     }
     Say "  恢复原样：退出 Clash Verge，把 $backup 里的文件拷回 $VergeDir（网卡原来的跃点数和 IPv6 设置记在同目录的两个 json 里；恢复 IPv6 用 Enable-NetAdapterBinding -Name '网卡名' -ComponentID ms_tcpip6）。"
     Pause-End
@@ -2119,7 +2277,7 @@ try {
     Invoke-ReopenClash
     Say ''
     Say "出错：$($_.Exception.Message)" 'Red'
-    Say ("位置：第 {0} 行  {1}" -f $_.InvocationInfo.ScriptLineNumber, $_.InvocationInfo.Line.Trim()) 'DarkGray'
+    Say ("位置：第 {0} 行" -f $_.InvocationInfo.ScriptLineNumber) 'DarkGray'
     Pause-End
     exit 1
 } finally {

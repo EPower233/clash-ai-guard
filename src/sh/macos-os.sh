@@ -49,10 +49,6 @@ detect_dns() {
     [[ -n $d ]] || d=$(ipconfig getoption "$1" router 2>/dev/null)
     printf '%s' "$d"
 }
-dns_a() {
-    if command -v dig >/dev/null 2>&1; then dig +short +time=3 +tries=1 @223.5.5.5 "$1" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1
-    else nslookup "$1" 223.5.5.5 2>/dev/null | awk '/^Address: /{print $2}' | grep -E '^[0-9.]+$' | head -1; fi
-}
 
 APP=''
 find_app() {
@@ -117,7 +113,7 @@ verify() {
             [[ ${NIC_DEV[i]} != "$clash_if" ]] && nic_is_up "${NIC_DEV[i]}" && { def_if=${NIC_DEV[i]}; break; }
         done
     fi
-    verify_tunnel_probes "$tun_if" "$mode" "$clash_if" "$def_if"
+    verify_local_state "$tun_if"
     # 组合配置只走 IPv4：物理网卡上有公网 IPv6、IPv6 默认路由或 IPv6 DNS 时，流量可能绕过 Clash 导致卡顿与真实 IP 泄露
     v6='' v6rt='' v6dns=''
     list_nics
@@ -139,7 +135,7 @@ verify() {
         mark 通过 '没有绕过 Clash 的 IPv6' '无公网 IPv6、无 IPv6 默认路由、无 IPv6 DNS'
     fi
     listen=$(netstat -anv -p udp 2>/dev/null | awk '$4 ~ /[.:]1053$/ { print $4 }')
-    if [[ -z $listen ]]; then mark 跳过 'DNS 只监听本机' 'Clash 没在运行'
+    if [[ -z $listen ]]; then mark 失败 'DNS 只监听本机' '未检测到预期监听端口，无法确认'
     elif ! grep -vqE '^127\.0\.0\.1[.:]1053$' <<< "$listen"; then mark 通过 'DNS 只监听本机' '只有 127.0.0.1:1053'
     else mark 失败 'DNS 只监听本机' "$(tr '\n' ' ' <<< "$listen")"; fi
     verify_common_configs_and_env "$mode"
@@ -167,7 +163,7 @@ verify() {
         mark 通过 '时区不会被自动改掉' "现在是 $(current_timezone)，没开「根据位置自动设置时区」"
     fi
     say ''
-    say "通过 $VERIFY_OK 项，失败 $VERIFY_BAD 项。失效保护需要手动测：AI 组临时选「拒绝」，claude.ai 应该打不开。" "$( (( VERIFY_BAD )) && echo "$RED" || echo "$GREEN")"
+    say "本地检查通过 $VERIFY_OK 项，失败 $VERIFY_BAD 项。实际拦截、DNS 和出口路径尚未验证。" "$( (( VERIFY_BAD )) && echo "$RED" || echo "$GREEN")"
     say '提示：若 Google 搜索仍显示真实城市，看页面底部来源小字：「根据你的设备」= 在「系统设置 → 隐私与安全性 → 定位服务」关掉浏览器的定位权限（防 Wi-Fi 周边定位）；用 Safari 时请关掉 iCloud 专用代理和 HTTP/3。' "$CYAN"
     (( VERIFY_BAD == 0 ))
 }
@@ -270,6 +266,7 @@ main() {
             [[ -n $CLASH_IF ]] || { ask_index "哪块网卡做「Clash 出口」（${clash_role}）？" "${#NIC_DEV[@]}" "$def_wifi"; CLASH_IF=${NIC_DEV[REPLY_VAL]}; }
         fi
         ifconfig "$DEFAULT_IF" >/dev/null 2>&1 && ifconfig "$CLASH_IF" >/dev/null 2>&1 || die "找不到网卡「${DEFAULT_IF}」或「${CLASH_IF}」。"
+        [[ $DEFAULT_IF =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $CLASH_IF =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die '网卡名称包含无效字符。'
         [[ $DEFAULT_IF != "$CLASH_IF" ]] || die '默认出口和 Clash 出口不能是同一块网卡。'
         if [[ $DUAL_EXIT == all ]]; then lan_if=$CLASH_IF; else lan_if=$DEFAULT_IF; fi
         if [[ -z $LAN_DNS ]]; then
@@ -317,7 +314,7 @@ main() {
     fi
     if (( ! DRY_RUN && ! YES )); then
         say '  执行时需要先退出 Clash Verge；退出期间 TUN 会断开，所有流量（包括 AI）都会直连。' "$YELLOW"
-        ask_choice '确认开始？y / n' y yes no
+        ask_choice '确认开始？y / n' n yes no
         [[ $REPLY_VAL == yes ]] || { say '已取消，什么都没改。'; exit 0; }
     fi
 
@@ -333,9 +330,9 @@ main() {
         fi
     fi
 
-    download_missing_rulesets
     wait_or_quit_clash
     create_backup_dir
+    download_missing_rulesets
     {
         echo "# 时区"; current_timezone
         echo "# 根据位置自动设置时区（1 = 开）"; defaults read /Library/Preferences/com.apple.timezone.auto Active 2>/dev/null
@@ -360,6 +357,7 @@ main() {
 
     load_lines "$VERGE_DIR/config.yaml"
     set_top_key mode rule
+    set_top_key allow-lan false
     set_top_key ipv6 false
     set_tun_key stack mixed
     set_tun_key auto-route true
@@ -372,7 +370,7 @@ main() {
 
     ifconfig 2>/dev/null | grep -q 'inet 198\.18\.0\.1 ' && tun_on=1
     print_finish_steps "$tun_on"
-    say '  浏览器也要关掉 HTTP/3（chrome://flags/#enable-quic → Disabled）和安全 DNS，并在「系统设置 → 隐私与安全性 → 定位服务」关掉浏览器的定位权限。' "$YELLOW"
+    say '  请按需核实浏览器 DNS 和 WebRTC 的出口。遇到 UDP 443 受限导致的延迟时，可测试关闭 HTTP/3。' "$YELLOW"
     say "  恢复原样：退出 Clash Verge，把 $BACKUP_DIR 里的文件拷回 ${VERGE_DIR}（原来的时区、对时、IPv6 和网络服务顺序记在同目录的 system-state.txt 里；恢复 IPv6 用 sudo networksetup -setv6automatic '网络服务名'）。"
     return 0
 }

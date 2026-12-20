@@ -9,9 +9,33 @@ binmode(STDOUT, ':encoding(UTF-8)');
 binmode(STDERR, ':encoding(UTF-8)');
 @ARGV = map { decode_utf8($_, 1) } @ARGV;
 
-my $REGION_AI   = '新加坡|狮城|台湾|日本|韩国|美国|加拿大|英国|德国|法国|荷兰|澳大利亚|Singapore|Taiwan|Japan|Korea|United States|USA|Canada|United Kingdom|Germany|France|Netherlands|Australia';
-my $BLOCK_AI    = '香港|澳门|中国|俄罗斯|伊朗|朝鲜|Hong Kong|HongKong|Macau|China|Russia';
-my $INFO_FILTER = '剩余|到期|套餐|官网|客服|邮箱|重置|过期|支持AI|Traffic|Expire|Reset';
+umask 0077;
+
+# Fail closed for ambiguous YAML merge/escaped keys; enforce strict TLS cert verify on dedicated chained landing nodes.
+sub unsafe_yaml_syntax {
+    for (@_) {
+        next if /^\s*#/;
+        return 1 if /(?:^|[\s,{])(?:<<\s*:|"(?:[^"\\]|\\.)*\\[xXuU][^"]*"\s*:)/;
+    }
+    return 0;
+}
+
+sub unsafe_certificate {
+    return 1 if unsafe_yaml_syntax(@_);
+    for (@_) {
+        next if /^\s*#/;
+        return 1 if /skip-cert-verify['"]?\s*:(?!\s*(?:false|0|'false'|"false")\s*(?:[,}]|#|$))/i;
+    }
+    return 0;
+}
+
+sub check_tls_flags {
+    my ($fields, $idx) = @_;
+    for my $k (keys %$fields) {
+        next unless $k =~ /^(?:insecure|allowInsecure|skip-cert-verify)$/i;
+        fail("第 $idx 个节点禁止跳过证书校验。") unless ($fields->{$k} // '') =~ /^(?:false|0)$/i;
+    }
+}
 
 sub fail {
     my ($msg) = @_;
@@ -30,6 +54,7 @@ sub trim {
 sub yq {
     my ($s) = @_;
     $s = '' unless defined $s;
+    fail('节点字段含换行或控制字符。') if $s =~ /[\x00-\x1F\x7F\x{2028}\x{2029}]/;
     $s =~ s/'/''/g;
     return "'$s'";
 }
@@ -123,9 +148,10 @@ sub read_utf8_lines {
 sub write_utf8_file {
     my ($path, $text) = @_;
     $text =~ s/\r\n/\n/g;
+    fail('请使用空的私密暂存目录。') if -e $path || -l $path;
     open my $fh, '>:encoding(UTF-8)', $path or fail("写入文件失败：$path ($!)");
-    print $fh $text;
-    close $fh;
+    print $fh $text or fail('写入移动配置失败。');
+    close $fh or fail('保存移动配置失败。');
 }
 
 sub url_unescape {
@@ -172,14 +198,15 @@ sub convert_uri_to_proxy {
     my $u = trim($raw);
     if ($u =~ /^vmess:\/\/(.+)$/i) {
         my $json_str = decode_b64_utf8(trim($1));
-        my $j = eval { JSON::PP->new->decode(encode_utf8($json_str)) };
-        fail("无法解析 vmess JSON：$u") unless ref($j) eq 'HASH';
+        my $j = eval { JSON::PP->new->decode($json_str) };
+        fail("无法解析 vmess JSON（第 $idx 个节点）") unless ref($j) eq 'HASH';
+        check_tls_flags($j, $idx);
         my $name = trim($j->{ps} // '') || "chain-vmess-$idx";
         my $srv  = trim($j->{add} // '');
         $srv =~ s/^\[|\]$//g;
         my $port = int($j->{port} // 0);
         my $uuid = trim($j->{id} // '');
-        fail("vmess 链接缺少服务器、端口或 UUID：$u") unless $srv ne '' && $port > 0 && $uuid ne '';
+        fail("vmess 链接缺少服务器、端口或 UUID（第 $idx 个节点）") unless $srv ne '' && $port > 0 && $uuid ne '';
         my $aid = ($j->{aid} // '') =~ /^\d+$/ ? int($j->{aid}) : 0;
         my $cipher = trim($j->{scy} // '') || 'auto';
         my $tls = (($j->{tls} // '') eq 'tls' || ($j->{tls} // '') eq 'true') ? 1 : 0;
@@ -236,12 +263,12 @@ sub convert_uri_to_proxy {
             $userinfo = ($userinfo !~ /:/) ? decode_b64_utf8($userinfo) : url_unescape($userinfo);
         } else {
             my $dec = decode_b64_utf8($body);
-            fail("无法解析 ss 链接：$u") unless $dec =~ /^(.+)@(\[[^\]]+\]|[^:\/?#]+):(\d+)\/?$/;
+            fail("无法解析 ss 链接（第 $idx 个节点）") unless $dec =~ /^(.+)@(\[[^\]]+\]|[^:\/?#]+):(\d+)\/?$/;
             ($userinfo, $srv, $port) = ($1, $2, int($3));
         }
         $srv =~ s/^\[|\]$//g;
         my ($method, $pass) = split /:/, $userinfo, 2;
-        fail("ss 链接缺少加密方式或密码：$u") unless defined($method) && defined($pass);
+        fail("ss 链接缺少加密方式或密码（第 $idx 个节点）") unless defined($method) && defined($pass);
         my @l = (
             "  - name: " . yq($frag),
             "    type: ss",
@@ -262,6 +289,7 @@ sub convert_uri_to_proxy {
         $srv =~ s/^\[|\]$//g;
         my $port = int($4);
         my $q = parse_query($5 // '');
+        check_tls_flags($q, $idx);
         my $name = (defined($6) && trim($6) ne '') ? url_unescape(trim($6)) : "chain-$scheme-$idx";
         my @l = ("  - name: " . yq($name));
 
@@ -282,7 +310,6 @@ sub convert_uri_to_proxy {
         } elsif ($scheme eq 'hysteria2' || $scheme eq 'hy2') {
             push @l, "    type: hysteria2", "    server: " . yq($srv), "    port: $port", "    password: " . yq(url_unescape($user_raw));
             push @l, "    sni: " . yq($q->{sni}) if ($q->{sni} // '') ne '';
-            push @l, "    skip-cert-verify: true" if ($q->{insecure} // '') =~ /^(1|true)$/i || ($q->{allowInsecure} // '') =~ /^(1|true)$/i;
             if (($q->{obfs} // '') ne '') {
                 push @l, "    obfs: " . yq($q->{obfs});
                 push @l, "    obfs-password: " . yq($q->{'obfs-password'}) if ($q->{'obfs-password'} // '') ne '';
@@ -292,7 +319,6 @@ sub convert_uri_to_proxy {
             my $sni = ($q->{sni} // '') ne '' ? $q->{sni} : ($q->{peer} // '');
             push @l, "    sni: " . yq($sni) if $sni ne '';
             push @l, "    client-fingerprint: " . yq($q->{fp}) if ($q->{fp} // '') ne '';
-            push @l, "    skip-cert-verify: true" if ($q->{allowInsecure} // '') =~ /^(1|true)$/i || ($q->{insecure} // '') =~ /^(1|true)$/i;
             my $net = lc($q->{type} // 'tcp');
             if ($net eq 'ws') {
                 my $wsp = ($q->{path} // '') ne '' ? $q->{path} : '/';
@@ -312,7 +338,6 @@ sub convert_uri_to_proxy {
                 push @l, "    servername: " . yq($sni) if $sni ne '';
                 push @l, "    client-fingerprint: " . yq($q->{fp}) if ($q->{fp} // '') ne '';
                 push @l, "    flow: " . yq($q->{flow}) if ($q->{flow} // '') ne '';
-                push @l, "    skip-cert-verify: true" if ($q->{allowInsecure} // '') =~ /^(1|true)$/i || ($q->{insecure} // '') =~ /^(1|true)$/i;
                 if ($sec eq 'reality' && ($q->{pbk} // '') ne '') {
                     push @l, "    reality-opts:", "      public-key: " . yq($q->{pbk});
                     push @l, "      short-id: " . yq($q->{sid}) if ($q->{sid} // '') ne '';
@@ -332,7 +357,7 @@ sub convert_uri_to_proxy {
         push @l, "    dialer-proxy: " . yq($dialer) if defined($dialer) && $dialer ne '';
         return { name => $name, yaml => join("\n", @l) };
     }
-    fail("不支持或格式有误的代理节点链接：$u（支持 vmess / vless / trojan / ss / hysteria2 / socks5）");
+    fail("不支持或格式有误的代理节点链接（第 $idx 个节点）（支持 vmess / vless / trojan / ss / hysteria2 / socks5）");
 }
 
 sub parse_proxy_item {
@@ -505,9 +530,6 @@ sub proxy_fields_to_uri {
         }
         push @qp, 'sni=' . url_escape($sni_val) if $sni_val ne '';
         push @qp, 'fp=' . url_escape($f->{'client-fingerprint'}) if ($f->{'client-fingerprint'} // '') ne '';
-        if (($f->{'skip-cert-verify'} // '') =~ /^(true|1)$/i) {
-            push @qp, ($t eq 'hysteria2' ? 'insecure=1' : 'allowInsecure=1');
-        }
         if ($t eq 'hysteria2' && ($f->{obfs} // '') ne '') {
             push @qp, 'obfs=' . url_escape($f->{obfs});
             push @qp, 'obfs-password=' . url_escape($f->{'obfs-password'}) if ($f->{'obfs-password'} // '') ne '';
@@ -547,6 +569,7 @@ sub extract_existing_chains {
     my @res;
     for my $p (split_yaml_proxy_items(\@sec)) {
         if (($p->{fields}{type} // '') ne 'direct' && ($p->{fields}{'dialer-proxy'} // '') ne '') {
+            fail('原链式节点跳过证书校验，请更换节点。') if unsafe_certificate(@{$p->{norm}});
             push @res, {
                 name   => $p->{fields}{name},
                 dialer => $p->{fields}{'dialer-proxy'},
@@ -560,6 +583,24 @@ sub extract_existing_chains {
 
 my $cmd = shift @ARGV // '';
 
+# 只匹配 DNS 配置中的解析器 URL 片段，节点名称和凭据可能包含相同文字。
+my $dns_route = qr{(?<=/dns-query)#DNS(?=['"\s,\]&]|$)};
+if ($cmd eq 'check-dns-group') {
+    my ($section, $legacy, $reference, $other, $other_ref) = ('', 0, 0, 0, 0);
+    for my $l (read_utf8_lines($ARGV[0])) {
+        next if $l =~ /^\s*#/;
+        if ($l =~ /^([\w-]+):/) { $section = $1; next; }
+        if ($section eq 'proxy-groups' && $l =~ /^  -\s+name:\s*(['"]?)(DNS|其他)\1\s*(?:#.*)?$/) {
+            if ($2 eq 'DNS') { $legacy = 1; } else { $other = 1; }
+        } elsif ($section eq 'dns') {
+            $reference = 1 if $l =~ /$dns_route/;
+            $other_ref = 1 if $l =~ m{/dns-query#其他(?=['"\s,\]&]|$)};
+        }
+    }
+    print (($reference && !$legacy || $other_ref && !$other) ? 'dangling' : $legacy ? 'legacy' : 'current');
+    exit 0;
+}
+
 if ($cmd eq 'detect-existing') {
     my ($prof_path) = @ARGV;
     my @chains = extract_existing_chains($prof_path, '链式前置');
@@ -567,8 +608,34 @@ if ($cmd eq 'detect-existing') {
     exit 0;
 }
 
-if ($cmd eq 'parse-chain') {
-    my ($spec, $existing_prof) = @ARGV;
+if ($cmd eq 'filter-proxies') {
+    my @section;
+    my $inside = 0;
+    for my $line (read_utf8_lines($ARGV[0])) {
+        if (!$inside) {
+            $inside = 1 if $line =~ /^proxies:\s*(?:#.*)?$/;
+            next;
+        }
+        last if $line =~ /^[^\s#-]/;
+        push @section, $line;
+    }
+    my @payload;
+    my $removed = 0;
+    for my $p (split_yaml_proxy_items(\@section)) {
+        if (unsafe_yaml_syntax(@{$p->{norm}})) { $removed++; next; }
+        fail('订阅节点格式无法解析，请使用标准节点列表。') unless length($p->{fields}{name} // '') && length($p->{fields}{type} // '');
+        push @payload, @{$p->{norm}};
+    }
+    print STDERR "已过滤 $removed 个含异常 YAML 合并或转义键的节点。\n" if $removed;
+    fail('订阅没有可用的节点。') unless @payload;
+    print join("\n", @payload), "\n";
+    exit 0;
+}
+
+if ($cmd eq 'parse-chain-stdin') {
+    my ($existing_prof) = @ARGV;
+    my $spec = eval { local $/; decode_utf8(scalar(<STDIN>) // '', 1) };
+    fail('链式节点输入必须为 UTF-8。') if $@;
     $spec = trim($spec // '');
     exit 0 if $spec eq '' || lc($spec) =~ /^(none|off|no)$/;
 
@@ -577,7 +644,7 @@ if ($cmd eq 'parse-chain') {
         @res = extract_existing_chains($existing_prof, '链式前置');
         fail('指定了 --chain-nodes keep，但已有「组合配置」中没有检测到任何带 dialer-proxy 的链式落地节点。') unless @res;
     } else {
-        my $content = (-f $spec) ? join("\n", read_utf8_lines($spec)) : $spec;
+        my $content = ($spec !~ m{://|[\r\n\x00]} && -f $spec) ? join("\n", read_utf8_lines($spec)) : $spec;
         if ($content =~ /^\s*(?:proxies:\s*$|-\s*\{?\s*name:\s*)/m) {
             my @ylines = split /\r?\n/, $content;
             my $pstart = 0;
@@ -592,6 +659,7 @@ if ($cmd eq 'parse-chain') {
             my %seen;
             for my $p (split_yaml_proxy_items(\@sec)) {
                 next if ($p->{fields}{type} // '') eq 'direct' || ($p->{fields}{name} // '') eq '';
+                fail('链式节点禁止跳过证书校验。') if unsafe_certificate(@{$p->{norm}});
                 my $nm = $p->{fields}{name};
                 my $base = $nm;
                 my $n = 2;
@@ -605,7 +673,12 @@ if ($cmd eq 'parse-chain') {
             my %seen;
             my $idx = 1;
             for my $tok (@toks) {
-                my $it = convert_uri_to_proxy($tok, $idx++, '链式前置');
+                my $it = eval {
+                    local $SIG{__WARN__} = sub { die "invalid node" };
+                    convert_uri_to_proxy($tok, $idx, '链式前置');
+                };
+                fail("第 $idx 个节点的编码或字段无效。") if $@ || !$it;
+                $idx++;
                 my $nm = $it->{name};
                 my $base = $nm;
                 my $n = 2;
@@ -619,11 +692,10 @@ if ($cmd eq 'parse-chain') {
             }
         }
     }
-    if (@res) {
-        print "NAMES:" . join(', ', map { yq($_->{name}) } @res) . "\n";
-        print "PLAIN:" . join('、', map { $_->{name} } @res) . "\n";
-        print join("\n", map { $_->{yaml} } @res) . "\n";
-    }
+    fail('未解析到可用的链式节点。') unless @res;
+    print "NAMES:" . join(', ', map { yq($_->{name}) } @res) . "\n";
+    print "PLAIN:" . join('、', map { $_->{name} } @res) . "\n";
+    print join("\n", map { $_->{yaml} } @res) . "\n";
     exit 0;
 }
 
@@ -633,6 +705,7 @@ if ($cmd eq 'export-mobile') {
     fail('找不到已生成的「组合配置」：请先完整运行一次脚本生成组合配置，再导出移动端配置。') unless defined($prof_path) && -f $prof_path;
 
     my @lines = read_utf8_lines($prof_path);
+    fail('组合配置含无法确认安全的 YAML 合并或转义键，请同步订阅并重新生成。') if unsafe_yaml_syntax(@lines);
     my %sections;
     my $cur_key = '';
     for my $l (@lines) {
@@ -647,7 +720,7 @@ if ($cmd eq 'export-mobile') {
     }
 
     my @flat_proxies;
-    my %used_names;
+    my (%used_names, %raw_name, %name_count, %resolved_group);
     my @chained_list;
 
     if ($sections{proxies}) {
@@ -655,6 +728,8 @@ if ($cmd eq 'export-mobile') {
             next if ($p->{fields}{type} // '') eq 'direct' || ($p->{fields}{name} // '') eq '';
             my $nm = $p->{fields}{name};
             $used_names{$nm} = 1;
+            $raw_name{$nm} = $nm;
+            $name_count{lc $nm}++;
             push @flat_proxies, format_proxy_top($p, '', '', 1);
             if (($p->{fields}{'dialer-proxy'} // '') ne '') {
                 push @chained_list, { name => $nm, dialer => $p->{fields}{'dialer-proxy'}, fields => $p->{fields} };
@@ -688,6 +763,7 @@ if ($cmd eq 'export-mobile') {
                 my @plist;
                 for my $it (split_yaml_proxy_items(\@pay_lines)) {
                     my $raw_name = $it->{fields}{name} // '';
+                    $name_count{lc $raw_name}++ if $raw_name ne '';
                     my $ptype = lc($it->{fields}{type} // '');
                     next if $raw_name eq '' || $ptype eq 'direct' || $ex_types{$ptype};
                     next if $ex_filter ne '' && $raw_name =~ /$ex_filter/;
@@ -696,6 +772,7 @@ if ($cmd eq 'export-mobile') {
                     my $dup = 2;
                     while ($used_names{$full}) { $full = "$base $dup"; $dup++; }
                     $used_names{$full} = 1;
+                    $raw_name{$full} = $raw_name;
                     push @plist, $full;
                     push @flat_proxies, format_proxy_top($it, $full, '', 1);
                 }
@@ -723,7 +800,7 @@ if ($cmd eq 'export-mobile') {
                 my ($k, $v) = ($1, trim($2));
                 $list_mode = '';
                 if ($k eq 'name') { $cur_g->{name} = unquote_yaml($v); }
-                elsif ($k eq 'type') { $cur_g->{type} = unquote_yaml($v); }
+                elsif ($k eq 'type') { $cur_g->{type} = unquote_yaml($v); $cur_g->{explicit_type} = 1; }
                 elsif ($k eq 'filter') { $cur_g->{filter} = unquote_yaml($v); }
                 elsif ($k eq 'exclude-filter') { $cur_g->{exclude_filter} = unquote_yaml($v); }
                 elsif ($k eq 'url') { $cur_g->{url} = unquote_yaml($v); }
@@ -742,6 +819,28 @@ if ($cmd eq 'export-mobile') {
         push @groups, $cur_g if $cur_g;
     }
 
+    # 仅迁移旧模板的两个默认解析出口。其他自定义引用仍然需要原组。
+    my @dns_groups = grep { $_->{name} eq 'DNS' } @groups;
+    my $dns_group = $dns_groups[0];
+    my $legacy_dns = @dns_groups == 1 && !exists $used_names{DNS} &&
+                     $dns_group->{explicit_type} && $dns_group->{type} eq 'select' &&
+                     @{$dns_group->{proxies}} == 1 && $dns_group->{proxies}[0] eq '其他' &&
+                     @{$dns_group->{use}} && !length($dns_group->{filter}) && !length($dns_group->{exclude_filter}) &&
+                     (grep { $_->{name} eq '其他' } @groups);
+    if ($legacy_dns) {
+        for my $line (@{$sections{dns} // []}) {
+            next unless $line =~ /^  (?:nameserver:|  ['"]?rule-set:ai-exclude['"]?:)[ \t]*\[/;
+            $line =~ s/$dns_route/#其他/g;
+        }
+        my $referenced =
+            (grep { grep { $_ eq 'DNS' } @{$_->{proxies}} } @groups) ||
+            (grep { $_->{dialer} eq 'DNS' } @chained_list) ||
+            (grep { /(?:^|[\s,{])dialer-proxy:\s*['"]?DNS['"]?(?=[\s,}]|$)/m } @flat_proxies) ||
+            (grep { /#DNS(?=['"\s,\]&]|$)/ } @{$sections{dns} // []}) ||
+            (grep { /,\s*DNS(?:,no-resolve)?['"]?\s*(?:#.*)?$/ } @{$sections{rules} // []}) ||
+            (grep { /(?:^|[\s,{])proxy:\s*['"]?DNS['"]?(?=[\s,}]|$)/ } @{$sections{'rule-providers'} // []});
+        $drop_groups{DNS} = 1 unless $referenced;
+    }
     my @mobile_groups;
     my $has_claude_grp = 0;
     my $ad_default_reject = 0;
@@ -764,7 +863,11 @@ if ($cmd eq 'export-mobile') {
                 if (!$seen_p{$pn}) { $seen_p{$pn} = 1; push @resolved, $pn; }
             }
         }
+        if ($g->{name} =~ /^(?:Claude|AI|链式前置)$/) {
+            @resolved = ('REJECT', grep { $_ ne 'REJECT' } @resolved);
+        }
         push @resolved, 'REJECT' unless @resolved;
+        $resolved_group{$g->{name}} = [@resolved];
         push @mobile_groups, "  - name: " . yq($g->{name}), "    type: $g->{type}", "    proxies:";
         push @mobile_groups, map { "      - " . yq($_) } @resolved;
         push @mobile_groups, "    url: " . yq($g->{url}) if $g->{url} ne '';
@@ -797,10 +900,17 @@ if ($cmd eq 'export-mobile') {
     for my $l (@{$sections{dns} // []}) {
         next if $l =~ /^\s*listen:\s*/;
         my $dl = $l;
+        if ($legacy_dns && $dl =~ /^\s*# DNS 规则表第 4 条：.*经 DNS 层节点/) {
+            $dl =~ s/经 DNS 层节点/经「其他」组/;
+        } elsif ($dl !~ /^\s*#/ && $dl =~ /$dns_route/) {
+            fail('找不到 DNS 出口对应的策略组，请完整重跑。') unless $dns_group || exists $used_names{DNS};
+        }
         $dl =~ s/#直连-备用//g;
         $dl =~ s/#直连//g;
-        if ($dl =~ /^(\s*'(?:rule-set:loyal-private|geosite:private)':\s*)\[.*\]\s*$/) {
-            $dl = $1 . "['system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']";
+        if ($dl =~ /^(\s*['"]?(?:rule-set:loyal-private|geosite:private)['"]?:)\s*(.*)$/) {
+            my ($key, $value) = ($1, $2);
+            fail('无法安全转换私网 DNS，请重新生成组合配置。') unless $value =~ /^\[.*\]\s*(?:#.*)?$/;
+            $dl = $key . " ['system']";
         }
         push @clean_dns, $dl;
     }
@@ -866,25 +976,34 @@ if ($cmd eq 'export-mobile') {
     }
 
     my $claude_target = $has_claude_grp ? 'Claude' : 'AI';
-    my @chain_names = map { $_->{name} } @chained_list;
     my $front_grp = (@chained_list && ($chained_list[0]{dialer} // '') ne '') ? $chained_list[0]{dialer} : '链式前置';
     my @sr_groups;
-    my ($non_chain_la, $chain_alt) = ('', '');
-    if (@chain_names) {
-        $chain_alt = join('|', map { my $e = esc_re($_); $e =~ s/,/./g; $e } @chain_names);
-        $non_chain_la = "(?!^($chain_alt)\$)";
-        push @sr_groups, "Claude = select, REJECT, policy-regex-filter=^($chain_alt)\$" if $has_claude_grp;
-        push @sr_groups, "$front_grp = select, REJECT, policy-regex-filter=^${non_chain_la}(?!.*($INFO_FILTER)).+";
-    }
-    my $ai_re = $chain_alt ne ''
-        ? "^((${chain_alt})\$|(?!.*(${BLOCK_AI}|${INFO_FILTER})).*(${REGION_AI}|GPT))"
-        : "^(?!.*(${BLOCK_AI}|${INFO_FILTER})).*(${REGION_AI}|GPT)";
-    if ($has_claude_grp) {
-        push @sr_groups, "AI = select, REJECT, Claude, policy-regex-filter=$ai_re";
-    } else {
-        push @sr_groups, "AI = select, REJECT, policy-regex-filter=$ai_re";
-    }
-    push @sr_groups, "其他 = select, policy-regex-filter=^${non_chain_la}(?!.*($INFO_FILTER)).+";
+    # Shadowrocket sees the original subscription names, without desktop prefixes.
+    # Exclude ambiguous names, including collisions with chain nodes.
+    my $add_group = sub {
+        my ($group) = @_;
+        my @alts;
+        for my $full (@{$resolved_group{$group} // []}) {
+            next unless exists $raw_name{$full};
+            my $name = $raw_name{$full};
+            next unless $name_count{lc $name} == 1;
+            next if $name =~ /^(?:DIRECT|REJECT|PASS|GLOBAL|AI|Claude|链式前置|其他)$/i;
+            my $literal = esc_re($name);
+            $literal =~ s/,/\\x2C/g;
+            $literal =~ s/#/\\x23/g;
+            $literal =~ s/;/\\x3B/g;
+            $literal =~ s/=/\\x3D/g;
+            push @alts, $literal;
+        }
+        my $choices = 'REJECT';
+        $choices .= ', Claude' if $group eq 'AI' && $has_claude_grp && grep { $_ eq 'Claude' } @{$resolved_group{AI} // []};
+        my $filter = @alts ? ', policy-regex-filter=^(' . join('|', @alts) . ')$' : '';
+        push @sr_groups, "$group = select, $choices$filter";
+    };
+    $add_group->('Claude') if $has_claude_grp;
+    $add_group->($front_grp) if @chained_list;
+    $add_group->('AI');
+    $add_group->('其他');
     push @sr_groups, "广告拦截 = select, REJECT, DIRECT" if $ad_default_reject;
 
     my @sr_rules;
@@ -944,9 +1063,6 @@ if ($cmd eq 'export-mobile') {
     $add_sr->("RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/private.txt,DIRECT");
     if ($ad_default_reject) {
         $add_sr->("RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/reject.txt,广告拦截");
-    } else {
-        push @sr_rules, "# 广告拦截默认关闭（与桌面端 PASS 一致；如需开启请取消下一行注释）";
-        push @sr_rules, "# RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/reject.txt,REJECT";
     }
     $add_sr->("DOMAIN-SUFFIX,bing.com,其他");
     $add_sr->("RULE-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/ruleset/proxy.txt,其他");
@@ -958,16 +1074,17 @@ if ($cmd eq 'export-mobile') {
     $add_sr->("FINAL,其他,dns-failed");
 
     my @sr_hdr = (
-        "# Shadowrocket（iOS 小火箭）AI 防封控与防泄露分流配置（由 $script_name 自动导出）",
-        "# 用法：",
-        "#   1. 在 Shadowrocket 首页导入你的机场订阅链接；",
+        "# Shadowrocket 分流配置（由 $script_name 自动导出）",
+        "# DNS 未按 AI 或 Claude 绑定出口，不能保证与桌面端同出口。",
+        "# 按订阅原名精确匹配，已排除重名。名称不能验证节点身份，订阅更新后请重新导出。",
+        "# 1. 导入订阅并启用本配置，全局路由选「配置」。先确认各组停在 REJECT，包括历史选择。",
     );
     if (@chained_list) {
-        my $cg_note = $has_claude_grp ? '、「Claude」' : '';
-        push @sr_hdr, "#   2. 打开同目录的 Shadowrocket-ChainNodes.txt，复制里面的独享落地节点链接导入 Shadowrocket，点节点右侧 (i) →「代理通过 (Proxy Via)」选「$front_grp」；";
-        push @sr_hdr, "#   3. 导入并启用本配置文件（配置 → 使用配置），在首页全局路由保持「配置（Config）」，并到策略组给「$front_grp」${cg_note}和「AI」选好节点。";
+        push @sr_hdr, "# 2. 导入 Shadowrocket-ChainNodes.txt 的链接。链接不含 Proxy Via 绑定。",
+                      "# 3. 逐个打开落地节点 (i)，将「代理通过 (Proxy Via)」设为「$front_grp」并保存。",
+                      "# 4. 核实全部绑定后选择前置、落地和其他节点，检查实际出口再使用。";
     } else {
-        push @sr_hdr, "#   2. 导入并启用本配置文件（配置 → 使用配置），首页全局路由选「配置（Config）」，并到策略组给「AI」选一个非香港节点（默认停在 REJECT 防漏）。";
+        push @sr_hdr, "# 2. 逐组核实节点身份和证书设置后选择节点，检查实际出口再使用。";
     }
 
     my $sr_text = join("\n",
@@ -981,11 +1098,11 @@ if ($cmd eq 'export-mobile') {
         "fallback-dns-server = https://1.1.1.1/dns-query#proxy, https://8.8.8.8/dns-query#proxy",
         "ipv6 = false",
         "prefer-ipv6 = false",
-        "dns-direct-system = false",
+        "dns-direct-system = true",
         "icmp-auto-reply = true",
         "always-reject-url-rewrite = false",
         "private-ip-answer = true",
-        "dns-direct-fallback-proxy = true",
+        "dns-direct-fallback-proxy = false",
         "block-quic = all-proxy",
         "always-real-ip = *.lan, *.local, *.localdomain, *.home.arpa, *.localhost, time.apple.com, *.ntp.org.cn, *.pool.ntp.org, captive.apple.com, detectportal.firefox.com, *.msftconnecttest.com, *.msftncsi.com, stun.*.*, localhost.ptlogin2.qq.com",
         "udp-policy-not-supported-behaviour = REJECT",
@@ -1000,14 +1117,9 @@ if ($cmd eq 'export-mobile') {
     write_utf8_file("$out_dir/Shadowrocket-AI.conf", $sr_text);
 
     if (@chained_list) {
-        my $cg_note = $has_claude_grp ? '，给「Claude」组选落地节点' : '';
         my @ul = (
-            "# Shadowrocket 链式代理（Proxy Via / 代理通过）独享落地节点导入清单",
-            "# 注意：此文件包含你的私有节点凭证，请勿上传到公开仓库！",
-            "# 操作步骤：",
-            "#   1. 全选复制下方节点链接，打开 Shadowrocket 会自动弹窗批量导入；",
-            "#   2. 导入并启用 Shadowrocket-AI.conf 后，点每个落地节点右侧的 (i) →「代理通过 (Proxy Via)」→ 选择「$front_grp」保存；",
-            "#   3. 在 Shadowrocket 首页给「$front_grp」选一个机场高速节点${cg_note}，即可在手机上复刻桌面端链式代理！",
+            "# 私有链式节点凭证，勿公开。",
+            @sr_hdr[3..$#sr_hdr],
             "",
         );
         for my $cn (@chained_list) {
@@ -1022,4 +1134,4 @@ if ($cmd eq 'export-mobile') {
     exit 0;
 }
 
-fail("未知命令：$cmd");
+fail("未知命令。");

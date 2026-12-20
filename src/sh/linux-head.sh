@@ -1,34 +1,36 @@
 #!/usr/bin/env bash
-# setup-clash-ai.sh —— Linux 版一键配置（Windows 版是 Setup-ClashAI.ps1，macOS 版是 setup-clash-ai-macos.sh）：安全连接 AI、合理分流、安全连接代理。
+# setup-clash-ai.sh —— Linux 版一键配置（Windows 版是 Setup-ClashAI.ps1，macOS 版是 setup-clash-ai-macos.sh）：生成分流配置，按需调整系统网络设置。
 #
-# 前提：已安装 Clash Verge Rev（deb / rpm / AppImage），至少打开过一次，并在「订阅」页导入了至少一个订阅。
+# 前提：已安装 Clash Verge Rev（deb / rpm / AppImage），至少打开过一次，并在「订阅」页导入了至少一个订阅。需要 Perl。
 # 用法（用普通用户运行，不要加 sudo；需要 root 的步骤脚本会自己调用 sudo）：
 #   bash setup-clash-ai.sh                交互式配置：启动时逐项选择
 #   bash setup-clash-ai.sh --update-nodes Clash Verge 更新订阅后，原地刷新「组合配置」里的内联节点（不需要 sudo）
 #   bash setup-clash-ai.sh --export-mobile ./mobile 从已有「组合配置」导出手机端 Clash Mi 与 Shadowrocket 配置（不需要 sudo）
-#   bash setup-clash-ai.sh --dry-run      只生成并检查配置、预览各层节点，不改任何东西
-#   bash setup-clash-ai.sh --verify       配好之后跑一遍验证清单
+#   bash setup-clash-ai.sh --dry-run      预览配置和候选节点，不安装配置。与 --update-nodes 互斥。若另加 --export-mobile 仍会导出文件
+#   bash setup-clash-ai.sh --verify       默认离线检查本机状态，不实测 AI 出口或拦截效果
 # 每个选项也可以用参数直接给出，给了就不再问，例如：
 #   bash setup-clash-ai.sh --subscriptions all --ai-keywords ';GPT' --timezone Asia/Singapore --adblock off --dual-exit no --yes
 # 其他参数：
-#   --chain-nodes 链接/文件/keep  链式代理独享落地节点（支持 vmess/vless/trojan/ss/hy2/socks5 链接、文件路径，或 keep 保留已有节点）
-#   --claude-group auto|on|off    有链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启）
+#   --chain-nodes 文件/链接/keep/none/-  建议用私密文件或 - 从标准输入读一行。已有链默认保留，清除才传 none
+#   --claude-group auto|on|off    默认 auto 在有链式节点时建立「Claude」组，首项 REJECT
 #   --export-mobile 目录          导出手机端配置（ClashMi-Mobile.yaml 与 Shadowrocket-AI.conf）到指定目录
 #   --dual-exit no|all|split      双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址
-#   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组防漏钩封号
+#   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组。会减弱路由隔离
 #   --restart-clash           由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
 #   --clash-dir 目录          Clash Verge 配置目录不在默认位置时
 #   --mihomo 路径             内核不在 /usr/bin/verge-mihomo 时
 #   --skip-system             只改 Clash，不动时区、对时和网络设置
 #
-# 双出口：all = 开 TUN 时一切经 Clash 从「Clash 出口」出去，关 TUN 时一切走「默认出口」；
-#   split = 直连流量走「默认出口」，代理流量（所有节点）走「Clash 出口」。两个出口各是哪块网卡由你选。
+# 普通境外 DNS 跟随「其他」。旧配置须完整重跑才能移除独立 DNS 组，--update-nodes 只刷新节点。
+# 默认关闭局域网代理共享，私有域名只交给内网或系统 DNS。--adblock off 时不生成广告组、列表及规则。
+# 订阅中跳过证书校验的节点不纳入候选。导出文件含凭据，使用专用私密目录。小火箭需逐个手动配置 Proxy Via。
+# 双出口 all 将组合配置的出站接口设为「Clash 出口」。split 让代理走「Clash 出口」，直连优先走「默认出口」。
+# split 的直连组使用按需探测（lazy: true，interval: 120 秒），空闲时可能跳过检查，切换时间不固定。
 #
 # 会改什么：Clash Verge 的 config.yaml / verge.yaml / profiles.yaml / 全局扩展覆写配置，新增「组合配置」与「安全直连」；
-# 系统时区与自动对时，开启宽松反向路径校验（rp_filter=2，防 Fedora 等发行版丢弃 TUN 与双出口回包），
-# 若开着 firewalld 则将 TUN 接口（Mihomo / Meta）加入 trusted 区域，并用 NetworkManager 关闭所有有线/无线连接档案的 IPv6 及安装新网络自动防护钩子；
-# 选了双出口时再调高 Clash 出口的跃点数。
-# 改之前全部备份到 Clash Verge 配置目录下的 setup-backup-时间 目录。
+# 设置时区与自动对时。按 NetworkManager 活动连接 UUID 关闭当前默认出口或指定双出口的 IPv6，双出口时调整路由跃点数。
+# 默认不改全局 rp_filter 和 firewalld，也不安装 IPv6 钩子。更换网络后请复查活动连接。
+# 完整安装时将原有 Clash 配置备份到 Clash Verge 配置目录下的 setup-backup-时间 目录。系统设置需另行恢复。
 # 不会做：禁用任何网卡、改订阅链接、替你选 AI 节点。
 
 if [ -z "${BASH_VERSION:-}" ]; then echo "请用 bash 运行：bash $0" >&2; exit 1; fi

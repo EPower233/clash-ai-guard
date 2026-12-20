@@ -5,12 +5,56 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  verify:
-    runs-on: ubuntu-latest
+  windows:
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Parse the installer and compile the event helper with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.ToString(2) -ne '5.1') { throw 'Expected Windows PowerShell 5.1' }
+          foreach ($file in 'Setup-ClashAI.ps1', 'Manage-DirectLinkEvents.ps1') {
+            $tokens = $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+          }
+          $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+          & $csc /nologo /codepage:65001 /target:winexe /r:System.Management.dll /r:System.Web.Extensions.dll `
+            "/out:$env:RUNNER_TEMP\DirectLinkEvents.exe" src\windows\DirectLinkEvents.cs
+          if ($LASTEXITCODE -ne 0) { throw 'DirectLinkEvents.cs failed to compile' }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check generated files with system Bash 3.2 and Perl
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: |
+          export PATH="/bin:/usr/bin:$PATH"
+          [[ $BASH_VERSION == 3.2.* ]]
+          /bin/bash build.sh --check
+          /usr/bin/perl -c src/sh/mobile_chain.pl
+
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check build sync, encoding (BOM/LF), Bash syntax & Bash 3.2 compatibility
         run: bash build.sh --check
@@ -18,23 +62,35 @@ jobs:
       - name: Validate PowerShell AST
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/Setup-ClashAI.ps1", [ref]$tokens, [ref]$errors)
-          if ($errors.Count -gt 0) {
-              $errors | ForEach-Object { Write-Error $_.ToString() }
-              exit 1
+          foreach ($file in 'Setup-ClashAI.ps1', 'Manage-DirectLinkEvents.ps1') {
+            $tokens = $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
           }
           Write-Host "PowerShell AST check passed (0 parse errors)."
 
       - name: Install Mihomo & run dry-run + kernel validation
         run: |
           set -euo pipefail
-          MIHOMO_VER=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | grep -oE '"tag_name":[[:space:]]*"[^"]+"' | head -1 | cut -d'"' -f4)
-          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-amd64-${MIHOMO_VER}.gz" | gunzip > /tmp/verge-mihomo
-          chmod +x /tmp/verge-mihomo
-
           SANDBOX=$(mktemp -d)
+          trap 'rm -rf "$SANDBOX"' EXIT
+          export TMPDIR="$SANDBOX"
+          fetch() {
+            curl -fsSL --proto '=https' --retry 3 --max-time 120 "$1" -o "$2"
+          }
+          MIHOMO_VER=v1.19.35
+          MIHOMO_SHA256=1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a
+          MIHOMO="$SANDBOX/verge-mihomo"
+          fetch "https://github.com/MetaCubeX/mihomo/releases/download/$MIHOMO_VER/mihomo-linux-amd64-$MIHOMO_VER.gz" "$MIHOMO.gz"
+          printf '%s  %s\n' "$MIHOMO_SHA256" "$MIHOMO.gz" | sha256sum --check --strict
+          gzip -dc "$MIHOMO.gz" > "$MIHOMO"
+          chmod +x "$MIHOMO"
+
+          # Ubuntu 24.04, CPython 3.12, PyPI manylinux x86_64 wheel.
+          python3.12 -m venv "$SANDBOX/venv"
+          printf '%s\n' 'PyYAML==6.0.3 --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc' > "$SANDBOX/requirements.txt"
+          "$SANDBOX/venv/bin/python" -m pip --isolated --disable-pip-version-check install \
+            --only-binary=:all: --no-deps --require-hashes -r "$SANDBOX/requirements.txt"
           mkdir -p "$SANDBOX/profiles" "$SANDBOX/ruleset"
           for rs in meta-ai-noncn private reject proxy direct lancidr cncidr telegramcidr; do
             printf "payload:\n  - '+.example.com'\n" > "$SANDBOX/ruleset/loyal-${rs}.yaml"
@@ -44,8 +100,13 @@ jobs:
             printf "payload:\n  - '198.51.100.0/24'\n" > "$SANDBOX/ruleset/loyal-${rs}.yaml"
           done
 
+          # Upstream replaces the same release. Check GitHub's asset digests before loading any data.
+          fetch https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/tags/latest "$SANDBOX/release.json"
           for gf in country.mmdb geoip.metadb geosite.dat GeoLite2-ASN.mmdb; do
-            curl -fsSL "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/${gf}" -o "$SANDBOX/${gf}"
+            digest=$(jq -er --arg name "$gf" '.assets[] | select(.name == $name) | .digest' "$SANDBOX/release.json")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            fetch "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$gf" "$SANDBOX/$gf"
+            printf '%s  %s\n' "${digest#sha256:}" "$SANDBOX/$gf" | sha256sum --check --strict
           done
           cp "$SANDBOX/country.mmdb" "$SANDBOX/Country.mmdb"
           cp "$SANDBOX/GeoLite2-ASN.mmdb" "$SANDBOX/ASN.mmdb"
@@ -77,18 +138,47 @@ jobs:
           EOF
 
           sed 's/^      # - { name: 示例节点/      - { name: 新加坡示例节点/' Combined-Profile.template.yaml > "$SANDBOX/Combined-Profile.test.yaml"
-          /tmp/verge-mihomo -t -d "$SANDBOX" -f "$SANDBOX/Combined-Profile.test.yaml"
-          /tmp/verge-mihomo -t -d "$SANDBOX" -f Safe-Direct.template.yaml
+          "$MIHOMO" -t -d "$SANDBOX" -f "$SANDBOX/Combined-Profile.test.yaml"
+          "$MIHOMO" -t -d "$SANDBOX" -f Safe-Direct.template.yaml
 
-          bash setup-clash-ai.sh --dry-run --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
-          bash setup-clash-ai.sh --dry-run --game-accel --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
+          bash setup-clash-ai.sh --dry-run --clash-dir "$SANDBOX" --mihomo "$MIHOMO" --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
+          bash setup-clash-ai.sh --dry-run --game-accel --clash-dir "$SANDBOX" --mihomo "$MIHOMO" --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --yes
 
           DUMMY_VMESS="vmess://$(printf '%s' '{"v":"2","ps":"test-chain-01","add":"203.0.113.10","port":"443","id":"00000000-0000-0000-0000-000000000000","aid":"0","scy":"auto","net":"ws","type":"none","host":"node.example.com","path":"/","tls":"tls","sni":"node.example.com"}' | base64 | tr -d '\n')"
-          bash setup-clash-ai.sh --skip-system --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --chain-nodes "$DUMMY_VMESS" --claude-group on --yes
-          bash setup-clash-ai.sh --skip-system --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo --subscriptions all --ai-keywords '' --timezone skip --adblock off --dual-exit no --chain-nodes keep --claude-group on --yes
-          bash setup-clash-ai.sh --update-nodes --export-mobile "$SANDBOX/mobile-out" --clash-dir "$SANDBOX" --mihomo /tmp/verge-mihomo
-          test -s "$SANDBOX/mobile-out/ClashMi-Mobile.yaml"
-          test -s "$SANDBOX/mobile-out/Shadowrocket-AI.conf"
-          test -s "$SANDBOX/mobile-out/Shadowrocket-ChainNodes.txt"
-          /tmp/verge-mihomo -t -d "$SANDBOX" -f "$SANDBOX/mobile-out/ClashMi-Mobile.yaml"
-          rm -rf "$SANDBOX"
+          setup=(bash setup-clash-ai.sh --clash-dir "$SANDBOX" --mihomo "$MIHOMO")
+          install=("${setup[@]}" --skip-system --subscriptions all --ai-keywords GPT --timezone skip --dual-exit no --yes)
+          check=("$SANDBOX/venv/bin/python" tests/check_profiles.py "$SANDBOX")
+          out="$SANDBOX/mobile-out"
+          "${install[@]}" --adblock off --chain-nodes "$DUMMY_VMESS" --claude-group on
+          "${check[@]}" --chain
+          "${install[@]}" --adblock off --chain-nodes keep --claude-group on
+          # A non-interactive rerun without either chain option must preserve the existing chain.
+          "${install[@]}" --adblock off
+          "${check[@]}" --chain
+
+          # Change the input so an unintended refresh would be observable.
+          sed -i 's/198\.51\.100\.10/198.51.100.20/' "$SANDBOX/profiles/Rtest1.yaml"
+          cp -r "$SANDBOX/profiles" "$SANDBOX/before-update"
+          if "${setup[@]}" --dry-run --update-nodes; then
+            echo "Incompatible flags were accepted" >&2
+            exit 1
+          fi
+          diff -r "$SANDBOX/before-update" "$SANDBOX/profiles"
+          "${setup[@]}" --update-nodes --export-mobile "$out"
+          "${check[@]}" --chain --export "$out"
+          grep -Fq '198.51.100.20' "$out/ClashMi-Mobile.yaml"
+          "$MIHOMO" -t -d "$SANDBOX" -f "$out/ClashMi-Mobile.yaml"
+
+          # An exporter may refuse to replace a private directory, but never mix generations.
+          "${install[@]}" --adblock off --chain-nodes none
+          cp -r "$out" "$SANDBOX/previous-export"
+          if ! "${setup[@]}" --export-mobile "$out"; then
+            diff -r "$SANDBOX/previous-export" "$out"
+            out="$SANDBOX/clean-export"
+            "${setup[@]}" --export-mobile "$out"
+          fi
+          "${check[@]}" --export "$out"
+
+          # Positive control for the provider and rule omitted above.
+          "${install[@]}" --adblock on --export-mobile "$SANDBOX/ads-on"
+          "${check[@]}" --ads --export "$SANDBOX/ads-on"

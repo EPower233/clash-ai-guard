@@ -1,6 +1,7 @@
 {{BUILD_COMBINED_HEADER}}
 
 mode: rule
+allow-lan: false
 ipv6: false
 unified-delay: true
 profile:
@@ -21,11 +22,6 @@ proxy-groups:
   - name: 其他
     type: select
     use: {{USE}}
-  # DNS 层：Clash 自己查境外域名时从这里出去。默认跟「其他」层走同一个节点，也可以单独选一个；没有直连选项。
-  - name: DNS
-    type: select
-    proxies: [其他]
-    use: {{USE}}
   # 广告开关：PASS = 关闭（继续往下匹配），REJECT = 开启。
   - name: 广告拦截
     type: select
@@ -41,7 +37,7 @@ rule-providers:
 {{SHARED_CLAUDE_CORE}}
   # Google 全系与其他 AI 本体及资格核验：挂代理时走 AI 保证同出口 IP；切「安全直连」时直接 REJECT 防泄露。
 {{SHARED_AI_CORE}}
-  # 通用验证码、Apple 登录、Stripe 支付与前端遥测：挂代理时跟着 AI 走（保证过盾/绑卡与 AI 页面同一出口 IP）；切「安全直连」时放行直连不误伤日常网站。
+  # 通用验证码、Apple 登录、Stripe 支付与前端遥测：配置独立 Claude 组时跟随 Claude，其他情况跟随 AI；切「安全直连」时放行直连不误伤日常网站。
   ai-auth:
     type: inline
     behavior: classical
@@ -62,9 +58,10 @@ rule-providers:
       - DOMAIN-SUFFIX,featuregates.org
       - DOMAIN-SUFFIX,prodregistryv2.org
       - DOMAIN-SUFFIX,beyondwickedmapping.org
-      - DOMAIN,browser-intake-us5-datadoghq.com
-      - DOMAIN-KEYWORD,datadog
-      - DOMAIN-KEYWORD,sift
+      - DOMAIN-SUFFIX,datadoghq.com
+      - DOMAIN-SUFFIX,datadoghq.eu
+      - DOMAIN-SUFFIX,sift.com
+      - DOMAIN-SUFFIX,siftscience.com
       - DOMAIN-SUFFIX,intercom.io
       - DOMAIN-SUFFIX,intercomcdn.com
       - DOMAIN-SUFFIX,segment.io
@@ -171,6 +168,20 @@ rules:
   - DOMAIN-SUFFIX,leigod.com,{{DIRECT_TARGET}}
   - DOMAIN-SUFFIX,nn.com,{{DIRECT_TARGET}}
   - DOMAIN-SUFFIX,uu.163.com,{{DIRECT_TARGET}}
+  # 国内 MC 联机穿透（樱花 / OpenFRP / ChmlFrp 等）与国内 / 局域网 / Radmin(26.0.0.0/8) MC 服（含 25565、基岩版 19132 及 SRV/FRP 任意自定义端口）优先直连：
+  # 仅对游戏进程与 MC 端口解析目的 IP 判断是否在国内，不影响下方日常浏览器的 no-resolve 策略，也避免被下方海外「游戏防串流」误拦。
+  - DOMAIN-SUFFIX,natfrp.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,sakurafrp.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,openfrp.net,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,of.gs,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,chmlfrp.cn,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,chmlfrp.net,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,locyanfrp.cn,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,hayfrp.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,mefrp.com,{{DIRECT_TARGET}}
+  - DOMAIN-SUFFIX,stellarfrp.top,{{DIRECT_TARGET}}
+  - IP-CIDR,26.0.0.0/8,{{DIRECT_TARGET}},no-resolve
+  - AND,((OR,((PROCESS-NAME,javaw.exe),(PROCESS-NAME,java.exe),(PROCESS-NAME,java),(PROCESS-NAME,Minecraft.Windows.exe),(DST-PORT,25565),(DST-PORT,19132))),(OR,((RULE-SET,loyal-private),(GEOSITE,private),(RULE-SET,loyal-direct),(RULE-SET,loyal-lancidr),(GEOIP,private),(IP-CIDR,26.0.0.0/8,no-resolve),(RULE-SET,loyal-cncidr),(GEOIP,CN)))),{{DIRECT_TARGET}}
 {{GAME_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,{{DIRECT_TARGET}}
   - GEOSITE,private,{{DIRECT_TARGET}}
@@ -182,7 +193,8 @@ rules:
   - RULE-SET,loyal-lancidr,{{DIRECT_TARGET}},no-resolve
   - GEOIP,private,{{DIRECT_TARGET}},no-resolve
   - RULE-SET,loyal-telegramcidr,其他,no-resolve
-  - RULE-SET,loyal-cncidr,{{DIRECT_TARGET}}
+  # 已知目的 IP 仍按国内网段直连，未知域名不为此规则额外解析。
+  - RULE-SET,loyal-cncidr,{{DIRECT_TARGET}},no-resolve
   # 其余未命中直连规则的未知境外 QUIC 一律拒绝，改走普通 HTTPS 进「其他」层。
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
   - MATCH,其他
@@ -201,12 +213,12 @@ dns:
   # 直连网站的解析也按下面的 DNS 规则表走。
   direct-nameserver: {{DIRECT_DNS}}
   direct-nameserver-follow-policy: true
-  # DNS 规则表第 4 条：其余所有域名，经 DNS 层节点查境外 DoH。
-  nameserver: ['https://1.1.1.1/dns-query#DNS', 'https://8.8.8.8/dns-query#DNS']
+  # 需要内核查询时，普通境外域名经「其他」访问 DoH。
+  nameserver: ['https://1.1.1.1/dns-query#其他', 'https://8.8.8.8/dns-query#其他']
   # DNS 规则表（从上往下匹配）
   nameserver-policy:
-    'rule-set:ai-exclude': ['https://1.1.1.1/dns-query#DNS', 'https://8.8.8.8/dns-query#DNS']
-    # 1. Claude 全系、Google 全系、其他 AI 本体、KYC、Cloudflare 验证码及配套登录验证 → 对应出口节点解析
+    'rule-set:ai-exclude': ['https://1.1.1.1/dns-query#其他', 'https://8.8.8.8/dns-query#其他']
+    # 1. AI、KYC 和登录验证的内核查询通过对应代理组访问 DoH。
     'rule-set:claude-core': ['https://1.1.1.1/dns-query#{{CLAUDE_TARGET}}', 'https://8.8.8.8/dns-query#{{CLAUDE_TARGET}}']
     'geosite:anthropic': ['https://1.1.1.1/dns-query#{{CLAUDE_TARGET}}', 'https://8.8.8.8/dns-query#{{CLAUDE_TARGET}}']
     'rule-set:ai-auth': ['https://1.1.1.1/dns-query#{{CLAUDE_TARGET}}', 'https://8.8.8.8/dns-query#{{CLAUDE_TARGET}}']
@@ -219,13 +231,21 @@ dns:
     'rule-set:ai-core': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
-    # 2. 局域网、私有域名 → 系统或局域网 DNS（带国内加密 DNS 兜底，避免 macOS TUN 下 system 解析器空列表报错）
+    # 2. 局域网、私有域名仅查询指定内网或系统 DNS，不并发提交给公共 DoH
     'rule-set:loyal-private': [{{PRIVATE_DNS}}]
     'geosite:private': [{{PRIVATE_DNS}}]
     # 3. 国内域名 → 国内加密 DNS 直连
     '+.leigod.com': {{DIRECT_DNS}}
     '+.nn.com': {{DIRECT_DNS}}
     '+.uu.163.com': {{DIRECT_DNS}}
+    '+.natfrp.com': {{DIRECT_DNS}}
+    '+.sakurafrp.com': {{DIRECT_DNS}}
+    '+.openfrp.net': {{DIRECT_DNS}}
+    '+.of.gs': {{DIRECT_DNS}}
+    '+.chmlfrp.net': {{DIRECT_DNS}}
+    '+.hayfrp.com': {{DIRECT_DNS}}
+    '+.mefrp.com': {{DIRECT_DNS}}
+    '+.stellarfrp.top': {{DIRECT_DNS}}
     'rule-set:loyal-direct': {{DIRECT_DNS}}
 
 {{SHARED_SNIFFER}}

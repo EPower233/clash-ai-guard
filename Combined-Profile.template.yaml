@@ -1,8 +1,9 @@
-# 组合配置模板：订阅只当节点来源；三层 DNS / AI / 其他 各选各的节点。
+# 组合配置模板。订阅只提供节点，代理侧的 DNS 查询跟随对应策略组。
 # 端口和 TUN 由 Clash Verge 的基础设置提供，这里不写。尖括号 <…> 是要替换的地方。
 # 注意：Clash Verge Rev 2.5.10+ 的服务模式运行在隔离沙盒目录中，拦截本地 type: file 路径；推荐直接用脚本自动内联节点（type: inline），或在此处将订阅的 proxies 粘贴到 payload 下。
 
 mode: rule
+allow-lan: false
 ipv6: false
 unified-delay: true
 profile:
@@ -11,7 +12,7 @@ profile:
 
 # （可选进阶）自建 VPS / 独享静态住宅落地 + 链式代理（dialer-proxy）：
 # 自建或静态住宅节点直连回国晚高峰易卡顿（如卡 assets-proxy.anthropic.com）时，可挂 dialer-proxy 借机场节点中转，目标网站看到的最终出口仍是这台独享落地 IP。
-# 用法：取消下方 proxies 段与 proxy-groups 中「链式前置」的注释，把「自建落地」放进 AI 组的 proxies（或单独建一个 Claude: [自建落地, REJECT] 组并把 anthropic 相关规则指向它）。
+# 用法：取消下方 proxies 段与 proxy-groups 中「链式前置」的注释，把「自建落地」放进 AI 组的 proxies（或单独建一个 Claude: [REJECT, 自建落地] 组并把 anthropic 相关规则指向它）。
 # 日后运行脚本加 -UpdateNodes / --update-nodes 原地刷新机场订阅节点时，不会覆盖你自己加的 proxies、链式前置组与自定义分流组。
 # proxies:
 #   - name: 自建落地
@@ -55,7 +56,7 @@ proxy-groups:
   # # （可选进阶）配合上方 proxies 里的 dialer-proxy 使用：用机场节点做高速前置中转，并可单独建 Claude 锁死组（含 REJECT 防漏）
   # - name: Claude
   #   type: select
-  #   proxies: [自建落地, REJECT]
+  #   proxies: [REJECT, 自建落地]
   # - name: 链式前置
   #   type: select
   #   proxies: [REJECT]
@@ -71,11 +72,6 @@ proxy-groups:
   # 其他层：其余所有需要代理的流量。
   - name: 其他
     type: select
-    use: [订阅A, 订阅B]
-  # DNS 层：Clash 自己查境外域名时从这里出去。默认跟「其他」层走同一个节点，也可以单独选一个；没有直连选项。
-  - name: DNS
-    type: select
-    proxies: [其他]
     use: [订阅A, 订阅B]
   # 广告开关：PASS = 关闭（继续往下匹配），REJECT = 开启。
   - name: 广告拦截
@@ -165,7 +161,7 @@ rule-providers:
       - DOMAIN,sydney.bing.com
       - DOMAIN,edgeservices.bing.com
       # 你自己要加进 AI 层的域名写在这里（DNS 也会自动跟着走 AI 层，切「安全直连」时也会自动封死）
-  # 通用验证码、Apple 登录、Stripe 支付与前端遥测：挂代理时跟着 AI 走（保证过盾/绑卡与 AI 页面同一出口 IP）；切「安全直连」时放行直连不误伤日常网站。
+  # 通用验证码、Apple 登录、Stripe 支付与前端遥测：配置独立 Claude 组时跟随 Claude，其他情况跟随 AI；切「安全直连」时放行直连不误伤日常网站。
   ai-auth:
     type: inline
     behavior: classical
@@ -186,9 +182,10 @@ rule-providers:
       - DOMAIN-SUFFIX,featuregates.org
       - DOMAIN-SUFFIX,prodregistryv2.org
       - DOMAIN-SUFFIX,beyondwickedmapping.org
-      - DOMAIN,browser-intake-us5-datadoghq.com
-      - DOMAIN-KEYWORD,datadog
-      - DOMAIN-KEYWORD,sift
+      - DOMAIN-SUFFIX,datadoghq.com
+      - DOMAIN-SUFFIX,datadoghq.eu
+      - DOMAIN-SUFFIX,sift.com
+      - DOMAIN-SUFFIX,siftscience.com
       - DOMAIN-SUFFIX,intercom.io
       - DOMAIN-SUFFIX,intercomcdn.com
       - DOMAIN-SUFFIX,segment.io
@@ -313,9 +310,23 @@ rules:
   - DOMAIN-SUFFIX,leigod.com,DIRECT
   - DOMAIN-SUFFIX,nn.com,DIRECT
   - DOMAIN-SUFFIX,uu.163.com,DIRECT
-  # # （可选）配合上方「游戏防串流」组使用：拦下漏钩的 Minecraft / Hypixel 联机连接（保留 80/443 正常浏览官网论坛）
-  # - DST-PORT,25565,游戏防串流
+  # 国内 MC 联机穿透（樱花 / OpenFRP / ChmlFrp 等）与国内 / 局域网 / Radmin(26.0.0.0/8) MC 服（含 25565、基岩版 19132 及 SRV/FRP 任意自定义端口）优先直连：
+  # 仅对游戏进程与 MC 端口解析目的 IP 判断是否在国内，不影响下方日常浏览器的 no-resolve 策略，也避免被下方海外「游戏防串流」误拦。
+  - DOMAIN-SUFFIX,natfrp.com,DIRECT
+  - DOMAIN-SUFFIX,sakurafrp.com,DIRECT
+  - DOMAIN-SUFFIX,openfrp.net,DIRECT
+  - DOMAIN-SUFFIX,of.gs,DIRECT
+  - DOMAIN-SUFFIX,chmlfrp.cn,DIRECT
+  - DOMAIN-SUFFIX,chmlfrp.net,DIRECT
+  - DOMAIN-SUFFIX,locyanfrp.cn,DIRECT
+  - DOMAIN-SUFFIX,hayfrp.com,DIRECT
+  - DOMAIN-SUFFIX,mefrp.com,DIRECT
+  - DOMAIN-SUFFIX,stellarfrp.top,DIRECT
+  - IP-CIDR,26.0.0.0/8,DIRECT,no-resolve
+  - AND,((OR,((PROCESS-NAME,javaw.exe),(PROCESS-NAME,java.exe),(PROCESS-NAME,java),(PROCESS-NAME,Minecraft.Windows.exe),(DST-PORT,25565),(DST-PORT,19132))),(OR,((RULE-SET,loyal-private),(GEOSITE,private),(RULE-SET,loyal-direct),(RULE-SET,loyal-lancidr),(GEOIP,private),(IP-CIDR,26.0.0.0/8,no-resolve),(RULE-SET,loyal-cncidr),(GEOIP,CN)))),DIRECT
+  # # （可选）配合上方「游戏防串流」组使用：拦下漏钩的海外 Minecraft / Hypixel 联机连接（国内/局域网服已在上方直连放行；保留 80/443 正常浏览官网论坛）
   # - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流
+  # - DST-PORT,25565,游戏防串流
   # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,DIRECT
   - GEOSITE,private,DIRECT
@@ -327,7 +338,8 @@ rules:
   - RULE-SET,loyal-lancidr,DIRECT,no-resolve
   - GEOIP,private,DIRECT,no-resolve
   - RULE-SET,loyal-telegramcidr,其他,no-resolve
-  - RULE-SET,loyal-cncidr,DIRECT
+  # 已知目的 IP 仍按国内网段直连，未知域名不为此规则额外解析。
+  - RULE-SET,loyal-cncidr,DIRECT,no-resolve
   # 其余未命中直连规则的未知境外 QUIC 一律拒绝，改走普通 HTTPS 进「其他」层。
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
   - MATCH,其他
@@ -402,6 +414,18 @@ dns:
     - '+.minecraftservices.com'
     - '*.xboxlive.com'
     - '+.lunarclientprod.com'
+    - 'mc.*.cn'
+    - 'play.*.cn'
+    - '+.natfrp.com'
+    - '+.sakurafrp.com'
+    - '+.openfrp.net'
+    - '+.of.gs'
+    - '+.chmlfrp.cn'
+    - '+.chmlfrp.net'
+    - '+.locyanfrp.cn'
+    - '+.hayfrp.com'
+    - '+.mefrp.com'
+    - '+.stellarfrp.top'
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
   # 固定例外：代理节点自身的地址，直连国内加密 DNS（阿里 + 腾讯）。
@@ -409,12 +433,12 @@ dns:
   # 直连网站的解析也按下面的 DNS 规则表走。
   direct-nameserver: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
   direct-nameserver-follow-policy: true
-  # DNS 规则表第 4 条：其余所有域名，经 DNS 层节点查境外 DoH。
-  nameserver: ['https://1.1.1.1/dns-query#DNS', 'https://8.8.8.8/dns-query#DNS']
+  # 需要内核查询时，普通境外域名经「其他」访问 DoH。
+  nameserver: ['https://1.1.1.1/dns-query#其他', 'https://8.8.8.8/dns-query#其他']
   # DNS 规则表（从上往下匹配）
   nameserver-policy:
-    'rule-set:ai-exclude': ['https://1.1.1.1/dns-query#DNS', 'https://8.8.8.8/dns-query#DNS']
-    # 1. Claude 全系、Google 全系、其他 AI 本体、KYC、Cloudflare 验证码及配套登录验证 → 对应出口节点解析
+    'rule-set:ai-exclude': ['https://1.1.1.1/dns-query#其他', 'https://8.8.8.8/dns-query#其他']
+    # 1. AI、KYC 和登录验证的内核查询通过对应代理组访问 DoH。
     'rule-set:claude-core': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:anthropic': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'rule-set:ai-auth': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
@@ -427,13 +451,21 @@ dns:
     'rule-set:ai-core': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'rule-set:ai-list': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
     'geosite:category-ai-!cn': ['https://1.1.1.1/dns-query#AI', 'https://8.8.8.8/dns-query#AI']
-    # 2. 局域网、私有域名 → 系统或局域网 DNS（带国内加密 DNS 兜底，避免 macOS TUN 下 system 解析器空列表报错）
-    'rule-set:loyal-private': ['system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
-    'geosite:private': ['system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    # 2. 局域网、私有域名仅查询指定内网或系统 DNS，不并发提交给公共 DoH
+    'rule-set:loyal-private': ['system']
+    'geosite:private': ['system']
     # 3. 国内域名 → 国内加密 DNS 直连
     '+.leigod.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
     '+.nn.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
     '+.uu.163.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.natfrp.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.sakurafrp.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.openfrp.net': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.of.gs': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.chmlfrp.net': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.hayfrp.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.mefrp.com': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+    '+.stellarfrp.top': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
     'rule-set:loyal-direct': ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
 
 sniffer:

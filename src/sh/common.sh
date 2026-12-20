@@ -1,4 +1,5 @@
 # ───────────── 参数 ─────────────
+umask 077
 DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
 SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
 DEFAULT_IF='' CLASH_IF='' LAN_DNS='' CLASH_DIR='' MIHOMO=''
@@ -43,6 +44,7 @@ while (( $# )); do
     esac
     shift
 done
+if (( DRY_RUN && UPDATE_NODES )); then echo '--dry-run 与 --update-nodes 不能同时使用' >&2; exit 2; fi
 [[ -z $ADBLOCK || $ADBLOCK == on || $ADBLOCK == off ]] || { echo '--adblock 只能是 on 或 off' >&2; exit 2; }
 [[ -z $DUAL_EXIT || $DUAL_EXIT =~ ^(no|all|split|yes)$ ]] || { echo '--dual-exit 只能是 no、all 或 split' >&2; exit 2; }
 [[ $CLAUDE_GROUP =~ ^(auto|on|off)$ ]] || { echo '--claude-group 只能是 auto、on 或 off' >&2; exit 2; }
@@ -81,6 +83,13 @@ ask() {
     a=$(trim "$a")
     REPLY_VAL=${a:-${2:-}}
 }
+ask_secret() {
+    local value=''
+    IFS= read -r -s -p "$1 " value || true
+    [[ -t 0 ]] && printf '\n'
+    value=$(trim "$value")
+    REPLY_VAL=${value:-$2}
+}
 # 问到输入合法为止：几个选项之一（y / n 当作 yes / no）
 ask_choice() {
     local prompt=$1 def=$2 a c; shift 2
@@ -106,9 +115,9 @@ if printf 'a\n' | grep -qP 'a' 2>/dev/null; then
     re_drop() { grep -v -P -- "$1"; }
     test_regex() { local rc=0; grep -P -- "$1" </dev/null >/dev/null 2>&1 || rc=$?; (( rc != 2 )); }
 elif perl -e 1 >/dev/null 2>&1; then
-    re_keep() { perl -CSDA -ne 'BEGIN { $re = shift @ARGV } print if /$re/' "$1"; }
-    re_drop() { perl -CSDA -ne 'BEGIN { $re = shift @ARGV } print unless /$re/' "$1"; }
-    test_regex() { perl -CSDA -e 'my $p = shift; exit(defined(eval { qr/$p/ }) ? 0 : 1)' "$1" 2>/dev/null; }
+    re_keep() { perl -CSDA -ne 'BEGIN { $re = shift @ARGV } print if /$re/' -- "$1"; }
+    re_drop() { perl -CSDA -ne 'BEGIN { $re = shift @ARGV } print unless /$re/' -- "$1"; }
+    test_regex() { perl -CSDA -e 'my $p = shift; exit(defined(eval { qr/$p/ }) ? 0 : 1)' -- "$1" 2>/dev/null; }
 else
     re_keep() { grep -E -- "$1"; }
     re_drop() { grep -v -E -- "$1"; }
@@ -119,7 +128,7 @@ esc_re() { printf '%s' "$1" | sed 's/[][\\^$.|?*+(){}]/\\&/g'; }
 
 # 按行读写文件（去掉 CR），读进全局数组 LINES，兼容无 nameref 的 Bash 3.2
 load_lines() { local l; LINES=(); while IFS= read -r l || [[ -n $l ]]; do LINES+=("${l%$'\r'}"); done < "$1"; }
-save_lines() { printf '%s\n' "${LINES[@]}" > "$1"; }
+save_lines() { printf '%s\n' "${LINES[@]}" | atomic_write "$1"; }
 set_top_key() {
     local k=$1 v=$2 i
     for i in "${!LINES[@]}"; do [[ ${LINES[i]} == "$k:"* ]] && { LINES[i]="$k: $v"; return; }; done
@@ -175,7 +184,13 @@ read_subscriptions() {
             case ${BASH_REMATCH[1]} in
                 type) SUB_TYPE[i]=$(unquote "${BASH_REMATCH[2]}") ;;
                 name) SUB_NAME[i]=$(unquote "${BASH_REMATCH[2]}") ;;
-                file) SUB_FILE[i]=$(unquote "${BASH_REMATCH[2]}") ;;
+                file)
+                    SUB_FILE[i]=$(unquote "${BASH_REMATCH[2]}")
+                    case ${SUB_FILE[i]} in
+                        */*|*\\*|.|..) die '订阅 file 字段必须是单个文件名。' ;;
+                    esac
+                    [[ ! -L $VERGE_DIR/profiles/${SUB_FILE[i]} ]] || die '拒绝读取指向符号链接的订阅配置。'
+                    ;;
                 updated) SUB_UPDATED[i]=$(unquote "${BASH_REMATCH[2]}") ;;
             esac
         elif (( i >= 0 )) && [[ $l =~ $re_opt ]]; then
@@ -185,46 +200,67 @@ read_subscriptions() {
     done < "$VERGE_DIR/profiles.yaml"
 }
 
-# 订阅文件里的节点名，一行一个（只用来预览；真正的筛选由内核做）
-# 认得两种常见写法：- {name: …, …} 和 - name: …（列表项可以顶格，name 也可以不是第一个键）
+# 预览、写入、更新及校验使用完全相同的过滤结果。文件名只接受 profiles 目录内的单个文件。
+filtered_proxies() {
+    [[ -n $1 && $1 != */* && $1 != *\\* && $1 != . && $1 != .. && -f $VERGE_DIR/profiles/$1 && ! -L $VERGE_DIR/profiles/$1 ]] || return 1
+    perl -e "$MOBILE_CHAIN_PL" -- filter-proxies "$VERGE_DIR/profiles/$1"
+}
 node_names() {
-    local path=$VERGE_DIR/profiles/$1 l started=0 ind=-1 rest n re_key
-    local re_start='^proxies:[[:space:]]*(#.*)?$' re_top='^[^[:space:]#-]' re_item='^([[:space:]]*)-[[:space:]]*(.*)$'
-    local re_flow="^[{][[:space:]]*name:[[:space:]]*(\"[^\"]*\"|'[^']*'|[^,}]+)" re_block='^name:[[:space:]]*(.+)$'
-    [[ -n $1 && -f $path ]] || return 0
-    while IFS= read -r l || [[ -n $l ]]; do
-        l=${l%$'\r'}
-        if (( ! started )); then [[ $l =~ $re_start ]] && started=1; continue; fi
-        [[ $l =~ $re_top ]] && break
-        if [[ $l =~ $re_item ]]; then
-            (( ind < 0 )) && ind=${#BASH_REMATCH[1]}
-            (( ${#BASH_REMATCH[1]} == ind )) || continue
-            rest=${BASH_REMATCH[2]}
-            if [[ $rest =~ $re_flow ]] || [[ $rest =~ $re_block ]]; then n=${BASH_REMATCH[1]}; else continue; fi
-        elif (( ind >= 0 )); then
-            re_key="^ {$(( ind + 2 ))}name:[[:space:]]*(.+)$"
-            [[ $l =~ $re_key ]] || continue
-            n=${BASH_REMATCH[1]}
-        else
-            continue
-        fi
+    local l n
+    local re_flow="^- +[{][[:space:]]*name:[[:space:]]*(\"[^\"]*\"|'[^']*'|[^,}]+)" re_block='^(- |  )name:[[:space:]]*(.+)$'
+    filtered_proxies "$1" | while IFS= read -r l; do
+        if [[ $l =~ $re_flow ]]; then n=${BASH_REMATCH[1]}
+        elif [[ $l =~ $re_block ]]; then n=${BASH_REMATCH[2]}
+        else continue; fi
         unquote "$n"; printf '\n'
-    done < "$path" | re_drop "$INFO_FILTER"
+    done | re_drop "$INFO_FILTER"
+}
+proxies_payload() {
+    filtered_proxies "$1" | sed 's/^/      /'
 }
 
-# 提取订阅文件里 proxies: 下的原始节点块并缩进到 payload: 下（使用 type: inline 彻底绕开 CVR 2.5.10+ 服务沙盒与 SAFE_PATHS 限制）
-proxies_payload() {
-    local path=$VERGE_DIR/profiles/$1 l started=0
-    local re_start='^proxies:[[:space:]]*(#.*)?$' re_top='^[^[:space:]#-]' re_blank='^[[:space:]]*(#.*)?$'
-    [[ -n $1 && -f $path ]] || return 0
+# 逐块比较内联节点和当前订阅，忽略 CRLF 差异，不输出含凭据的差异文本。
+check_payloads() {
+    local l src='' expected='' actual='' in_payload=0 count=0 section=0 providers=0 re_provider='^  [^[:space:]#]'
     while IFS= read -r l || [[ -n $l ]]; do
         l=${l%$'\r'}
-        if (( ! started )); then [[ $l =~ $re_start ]] && started=1; continue; fi
-        [[ $l =~ $re_top ]] && break
-        [[ $l =~ $re_blank ]] && continue
-        printf '      %s\n' "$l"
-    done < "$path"
+        if (( in_payload )); then
+            if [[ $l == '      '* ]]; then actual="$actual$l"$'\n'; continue; fi
+            [[ ${actual%$'\n'} == "$expected" ]] || return 1
+            in_payload=0
+        fi
+        if [[ $l == 'proxy-providers:' ]]; then
+            (( section == 0 && providers == 0 )) || return 1
+            section=1
+            continue
+        fi
+        (( section )) || continue
+        if [[ $l =~ ^[^[:space:]#] ]]; then section=0; continue; fi
+        if [[ $l =~ $re_provider ]]; then
+            [[ $l == *: && -z $src && $providers == "$count" ]] || return 1
+            providers=$(( providers + 1 ))
+        elif [[ $l == '    # setup-clash-ai source-file: '* ]]; then
+            [[ -z $src && $providers -gt $count ]] || return 1
+            src=${l#*source-file: }
+        elif [[ $l == '    payload:' ]]; then
+            [[ -n $src ]] || return 1
+            expected=$(proxies_payload "$src") || return 1
+            [[ -n $expected ]] || return 1
+            src='' actual='' in_payload=1 count=$(( count + 1 ))
+        fi
+    done < "$1"
+    if (( in_payload )); then [[ ${actual%$'\n'} == "$expected" ]] || return 1; fi
+    [[ -z $src && $count -gt 0 && $providers == "$count" ]]
 }
+
+# 同目录的私有临时文件保证 rename 原子替换，避免沿用原文件宽松的权限。
+atomic_write() (
+    local tmp
+    [[ ! -L $1 && ! -d $1 ]] || exit 1
+    tmp=$(mktemp "$1.tmp.XXXXXX") || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    cat > "$tmp" && mv -f "$tmp" "$1"
+)
 
 # 100% 字面量模板替换（结果写入 REPLY_STR，不吃末尾换行，也不受 bash 3.2 下 \ / & 转义影响）
 replace_tok() {
@@ -236,30 +272,23 @@ replace_tok() {
     REPLY_STR="${out}${s}"
 }
 
-# 内核本地控制接口：兼容 Linux /run、macOS /var/run 服务模式 socket、sidecar Unix socket 与 TCP 控制器
+# Mihomo 的本地 IPC 无需密钥。只读受信任属主的 Unix socket，不回退到 TCP。
 api() {
-    local sock secret cfg_sock tcp_ctrl
+    local sock cfg_sock
     local -a socks=()
-    secret=$(unquote "$(sed -n 's/^secret:[[:space:]]*//p' "$VERGE_DIR/config.yaml" 2>/dev/null | head -1)")
-    cfg_sock=$(unquote "$(sed -n 's/^external-controller-unix:[[:space:]]*//p' "$VERGE_DIR/config.yaml" 2>/dev/null | head -1)")
     if [[ -z $CLASH_DIR ]]; then
         socks+=("/run/clash-verge-service/users/$(id -u)/verge-mihomo.sock" "/var/run/clash-verge-service/users/$(id -u)/verge-mihomo.sock")
     fi
-    socks+=("$cfg_sock" "$VERGE_DIR/verge-mihomo.sock")
-    for sock in "${socks[@]}"; do
-        [[ -n $sock && -S $sock ]] || continue
-        if [[ -n $secret ]]; then
-            curl -sf -m 3 --unix-socket "$sock" -H "Authorization: Bearer $secret" "http://localhost$1" 2>/dev/null && return 0
-        fi
-        curl -sf -m 3 --unix-socket "$sock" "http://localhost$1" 2>/dev/null && return 0
-    done
-    tcp_ctrl=$(unquote "$(sed -n 's/^external-controller:[[:space:]]*//p' "$VERGE_DIR/config.yaml" 2>/dev/null | head -1)")
-    if [[ -n $tcp_ctrl && -z $CLASH_DIR ]]; then
-        if [[ -n $secret ]]; then
-            curl -sf -m 3 -H "Authorization: Bearer $secret" "http://${tcp_ctrl}$1" 2>/dev/null && return 0
-        fi
-        curl -sf -m 3 "http://${tcp_ctrl}$1" 2>/dev/null && return 0
+    cfg_sock=$(unquote "$(sed -n 's/^external-controller-unix:[[:space:]]*//p' "$VERGE_DIR/config.yaml" 2>/dev/null | head -1)")
+    if [[ $cfg_sock == /* && ( -z $CLASH_DIR || $cfg_sock == "$VERGE_DIR/"* ) && $cfg_sock != */../* ]]; then
+        socks+=("$cfg_sock")
     fi
+    socks+=("$VERGE_DIR/verge-mihomo.sock")
+    for sock in "${socks[@]}"; do
+        [[ -S $sock && ! -L $sock ]] || continue
+        perl -e 'my @s = lstat $ARGV[0]; exit !(@s && -S _ && ($s[4] == 0 || $s[4] == $<))' "$sock" || continue
+        curl -q --noproxy '*' -sf -m 3 --unix-socket "$sock" "http://localhost$1" 2>/dev/null && return 0
+    done
     return 1
 }
 group_now() {
@@ -304,51 +333,72 @@ find_combined_profile_path() {
     done
 }
 
-export_mobile() {
+export_mobile() (
     local out_dir=$1 src_prof=${2:-} abs_out meta chain_cnt has_cg mihomo out
     [[ -n $src_prof ]] || src_prof=$(find_combined_profile_path)
     [[ -n $src_prof && -f $src_prof ]] || die '找不到已生成的「组合配置」：请先完整运行一次脚本生成组合配置，再导出移动端配置。'
     command -v perl >/dev/null 2>&1 || die '导出移动端配置需要系统自带的 perl。'
-    mkdir -p "$out_dir" || die "无法创建导出目录：${out_dir}"
-    abs_out=$(cd "$out_dir" && pwd)
-    meta=$(perl -e "$MOBILE_CHAIN_PL" -- export-mobile "$src_prof" "$abs_out" "$SCRIPT_NAME") || exit 1
+    check_payloads "$src_prof" || die '组合配置与当前过滤后的订阅内容不一致，或缺少来源标记。请先同步节点或完整重跑。'
+    [[ $out_dir == /* ]] || out_dir=$PWD/$out_dir
+    [[ ! -L ${out_dir%/} ]] && mkdir -p "$out_dir" || die '无法创建独立导出目录。'
+    abs_out=$(cd "$out_dir" && pwd -P) || die '导出目录不可用。'
+    local stage name
+    stage=$(mktemp -d "$abs_out/.mobile.XXXXXX") || die '无法创建私有临时目录。'
+    trap 'rm -f "$stage/ClashMi-Mobile.yaml" "$stage/Shadowrocket-AI.conf" "$stage/Shadowrocket-ChainNodes.txt"; rmdir "$stage"' EXIT
+    meta=$(perl -e "$MOBILE_CHAIN_PL" -- export-mobile "$src_prof" "$stage" "$SCRIPT_NAME") || exit 1
     chain_cnt=${meta%% *}; has_cg=${meta#* }
+    [[ $chain_cnt =~ ^[0-9]+$ && $has_cg =~ ^[01]$ ]] || die '导出结果无效。'
+    for name in ClashMi-Mobile.yaml Shadowrocket-AI.conf Shadowrocket-ChainNodes.txt; do
+        [[ ! -d $abs_out/$name && ! -L $abs_out/$name ]] || die '目标文件是目录或符号链接，已停止导出。'
+        [[ $name == Shadowrocket-ChainNodes.txt && $chain_cnt == 0 ]] && continue
+        [[ -s $stage/$name ]] && chmod 600 "$stage/$name" || die '移动配置生成不完整。'
+    done
     mihomo=$(find_mihomo)
-    if [[ -n $mihomo ]]; then
-        out=$("$mihomo" -t -d "$VERGE_DIR" -f "$abs_out/ClashMi-Mobile.yaml" 2>&1)
-        [[ $out == *'test is successful'* ]] || die "导出的 ClashMi-Mobile.yaml 内核检查未通过："$'\n'"$out"
-    fi
+    [[ -n $mihomo && -x $mihomo ]] || die '移动导出必须通过内核检查，请用 --mihomo 指定内核路径。'
+    out=$("$mihomo" -t -d "$VERGE_DIR" -f "$stage/ClashMi-Mobile.yaml" 2>&1) &&
+        [[ $out == *'test is successful'* ]] || die 'ClashMi-Mobile.yaml 内核检查未通过，未发布。'
+    for name in ClashMi-Mobile.yaml Shadowrocket-AI.conf Shadowrocket-ChainNodes.txt; do
+        if [[ $name == Shadowrocket-ChainNodes.txt && $chain_cnt == 0 ]]; then
+            rm -f "$abs_out/$name" || die '旧的链式凭据文件未能清除。'
+        else
+            mv -f "$stage/$name" "$abs_out/$name" || die "发布 $name 失败，请检查导出目录。"
+        fi
+    done
     say "已导出移动端配置到 ${abs_out} ：" "$GREEN"
     say "  - Clash Mi / FlClash / CMFA（含全部内联节点$( (( chain_cnt > 0 )) && printf '与链式代理' )，直接导入即用）：${abs_out}/ClashMi-Mobile.yaml" "$GREEN"
-    say "  - Shadowrocket 分流配置（自动禁 QUIC、防 DNS 泄露$( (( has_cg )) && printf '、Claude 锁死组' )）：${abs_out}/Shadowrocket-AI.conf" "$GREEN"
+    say "  - Shadowrocket 分流配置（需在设备上核验 DNS 和分流$( (( has_cg )) && printf '、Claude 锁死组' )）：${abs_out}/Shadowrocket-AI.conf" "$GREEN"
     if (( chain_cnt > 0 )); then
         say "  - Shadowrocket 链式落地节点一键导入链接（含私人密钥，勿公开）：${abs_out}/Shadowrocket-ChainNodes.txt" "$YELLOW"
     fi
-}
+)
 
 ask_and_resolve_chain_nodes() {
     CHAIN_NAMES_QUOTED='' CHAIN_NAMES_PLAIN='' CHAIN_YAML_ITEMS='' ENABLE_CLAUDE_GROUP=0
     local ex_prof ex_names parsed l line_no=0 low_spec
     ex_prof=$(find_combined_profile_path)
-    if (( ! CHAIN_NODES_SET && ! YES )); then
-        ex_names=''
-        if [[ -n $ex_prof ]] && command -v perl >/dev/null 2>&1; then
-            ex_names=$(perl -e "$MOBILE_CHAIN_PL" -- detect-existing "$ex_prof" 2>/dev/null || true)
+    ex_names=''
+    if [[ -n $ex_prof && -z $(trim "$CHAIN_NODES") ]]; then
+        ex_names=$(perl -e "$MOBILE_CHAIN_PL" -- detect-existing "$ex_prof") || die '无法读取已有链式节点。'
+        if [[ -z $ex_names ]] && grep -Eq 'dialer-proxy:|^  - name: Claude$' "$ex_prof"; then
+            die '检测到无法解析的链式配置，请明确提供新节点或用 --chain-nodes none 清除。'
         fi
+        [[ -z $ex_names ]] || CHAIN_NODES=keep
+    fi
+    if (( ! CHAIN_NODES_SET && ! YES )); then
         say ''
         say '链式代理（可选进阶）：有自建 VPS 或独享静态住宅节点时，可借机场节点做高速前置中转（dialer-proxy），目标网站看到的始终是独享落地 IP。'
         if [[ -n $ex_names ]]; then
-            ask "检测到已有链式落地节点（${ex_names}）：回车保留（keep），输入 none 清除，或粘贴新节点链接/文件路径" 'keep'
+            ask_secret "检测到已有链式落地节点（${ex_names}）：回车保留（keep），输入 none 清除，或粘贴新节点链接/文件路径" 'keep'
             CHAIN_NODES=$REPLY_VAL
         else
-            ask '链式落地节点（粘贴 vmess/vless/trojan/ss/hy2/socks5 链接或文件路径，多个用逗号隔开；没有就直接回车跳过）' ''
+            ask_secret '链式落地节点（粘贴 vmess/vless/trojan/ss/hy2/socks5 链接或文件路径，多个用逗号隔开；没有就直接回车跳过）' ''
             CHAIN_NODES=$REPLY_VAL
         fi
     fi
     low_spec=$(lower "$(trim "$CHAIN_NODES")")
     if [[ -n $low_spec && $low_spec != none && $low_spec != off && $low_spec != no ]]; then
         command -v perl >/dev/null 2>&1 || die '解析链式代理节点需要系统自带的 perl。'
-        parsed=$(perl -e "$MOBILE_CHAIN_PL" -- parse-chain "$CHAIN_NODES" "$ex_prof") || exit 1
+        parsed=$(perl -e "$MOBILE_CHAIN_PL" -- parse-chain-stdin "$ex_prof" <<< "$CHAIN_NODES") || exit 1
         while IFS= read -r l || [[ -n $l ]]; do
             line_no=$(( line_no + 1 ))
             if (( line_no == 1 )) && [[ $l == NAMES:* ]]; then
@@ -359,6 +409,7 @@ ask_and_resolve_chain_nodes() {
                 CHAIN_YAML_ITEMS="${CHAIN_YAML_ITEMS}${l}"$'\n'
             fi
         done <<< "$parsed"
+        [[ -n $CHAIN_NAMES_QUOTED ]] || die '没有解析出可用链式节点。'
         if [[ -n $CHAIN_NAMES_QUOTED ]]; then
             if [[ $CLAUDE_GROUP == on ]]; then ENABLE_CLAUDE_GROUP=1
             elif [[ $CLAUDE_GROUP == off ]]; then ENABLE_CLAUDE_GROUP=0
@@ -372,7 +423,7 @@ ask_and_resolve_chain_nodes() {
 }
 
 # 原地刷新已有「组合配置」中的内联订阅节点（不需要 sudo，也不用重答问题）
-update_nodes() {
+update_nodes() (
     read_subscriptions
     local i existing=-1 first prof_path l cur_src='' in_payload=0 count=0 pl mihomo check out
     local re_src='^    # setup-clash-ai source-file:[[:space:]]*([^[:space:]]+)'
@@ -405,17 +456,23 @@ update_nodes() {
         fi
     done < "$prof_path"
     (( count > 0 )) || die '当前「组合配置」还是旧版 type: file 格式，请完整重新运行一次脚本升级到内联格式。'
-    check=$(mktemp "${TMPDIR:-/tmp}/combined-profile-update.XXXXXX") || die '建不了临时文件。'
-    printf '%s\n' "${out_lines[@]}" > "$check"
+    [[ ! -L $prof_path && ${SUB_FILE[existing]} != */* ]] || die '组合配置路径异常。'
+    check=$(mktemp "$prof_path.tmp.XXXXXX") || die '建不了临时文件。'
+    trap 'rm -f "$check"' EXIT
+    printf '%s\n' "${out_lines[@]}" > "$check" || die '写入临时配置失败。'
+    check_payloads "$check" || die '订阅内容无法核对，未改动原文件。'
     mihomo=$(find_mihomo)
     if [[ -n $mihomo ]]; then
-        out=$("$mihomo" -t -d "$VERGE_DIR" -f "$check" 2>&1)
-        [[ $out == *'test is successful'* ]] || { rm -f "$check"; die "刷新节点后内核检查未通过，未改动原文件："$'\n'"$out"; }
+        out=$("$mihomo" -t -d "$VERGE_DIR" -f "$check" 2>&1) &&
+            [[ $out == *'test is successful'* ]] || die '刷新节点后内核检查未通过，未改动原文件。'
     fi
-    printf '%s\n' "${out_lines[@]}" > "$prof_path" || { rm -f "$check"; die '写入更新后的组合配置失败。'; }
-    rm -f "$check"
+    local backup
+    backup=$(mktemp -d "$VERGE_DIR/setup-backup-$(date +%Y%m%d-%H%M%S).XXXXXX") &&
+        mkdir "$backup/profiles" && cp "$prof_path" "$backup/profiles/" || die '备份失败，未改动原文件。'
+    mv -f "$check" "$prof_path" || die '替换组合配置失败。'
+    say "原配置已备份到 $backup/profiles"
     say "已从 $count 个订阅文件同步最新节点到「组合配置」（${SUB_FILE[existing]}）。在 Clash Verge「订阅」页点一下重新激活即可生效。" "$GREEN"
-}
+)
 
 # ───────────── 公共验证辅助函数 ─────────────
 VERIFY_OK=0 VERIFY_BAD=0
@@ -453,9 +510,9 @@ print(q, d)
     fi
     q=${res%% *}; d=${res#* }
     if [[ $q == off ]]; then mark 通过 "${name} 已关 HTTP/3（QUIC）" 'enable-quic = Disabled'
-    else mark 提醒 "${name} 还没关 HTTP/3（QUIC）" "TUN 会静默丢弃 UDP 443，不关会导致切任何节点都卡：打开 ${scheme}://flags/#enable-quic 设为 Disabled 并重启浏览器"; fi
+    else mark 提醒 "${name} 未检测到禁用 HTTP/3 的设置（QUIC）" "若 UDP 443 受限且网页加载慢，可对比关闭 QUIC 前后的表现。打开 ${scheme}://flags/#enable-quic 设为 Disabled 并重启浏览器"; fi
     if [[ $d == off ]]; then mark 通过 "${name} 已关安全 DNS（DoH）" 'dns_over_https = off'
-    else mark 提醒 "${name} 还没关安全 DNS（DoH）" "当前模式为 ${d}，会绕过 Clash 的 Fake-IP：到浏览器设置关闭「使用安全 DNS」"; fi
+    else mark 提醒 "${name} 未检测到禁用安全 DNS 的设置（DoH）" "当前模式为 ${d}。核实浏览器解析路径，独立 DoH 可能绕过 Fake-IP"; fi
 }
 check_gecko_browser() {
     local name=$1 r pf pfile='' extfile ext_flat rtc_off=0
@@ -474,38 +531,26 @@ check_gecko_browser() {
     if grep -Eq '^user_pref\("network\.http\.http3\.enable",[[:space:]]*false\);' "$pfile" 2>/dev/null; then
         mark 通过 "${name} 已关 HTTP/3（QUIC）" 'network.http.http3.enable = false'
     else
-        mark 提醒 "${name} 还没关 HTTP/3（QUIC）" 'TUN 会静默丢弃 UDP 443，不关会导致网页卡顿：about:config 把 network.http.http3.enable 设为 false'
+        mark 提醒 "${name} 未检测到禁用 HTTP/3 的设置（QUIC）" '若 UDP 443 受限且网页加载慢，可在 about:config 将 network.http.http3.enable 设为 false'
     fi
     if grep -Eq '^user_pref\("network\.trr\.mode",[[:space:]]*5\);' "$pfile" 2>/dev/null; then
         mark 通过 "${name} 已关安全 DNS（DoH）" 'network.trr.mode = 5'
     else
-        mark 提醒 "${name} 未显式关闭安全 DNS（DoH）" '建议到设置 → 隐私与安全 →「基于 HTTPS 的 DNS」选「关闭」（或 about:config 设 network.trr.mode = 5）'
+        mark 提醒 "${name} 未显式关闭安全 DNS（DoH）" '请核实浏览器解析路径。若需要统一交给 Clash 解析，可检查 network.trr.mode'
     fi
     if grep -Eq '^user_pref\("media\.peerconnection\.enabled",[[:space:]]*false\);' "$pfile" 2>/dev/null || [[ $ext_flat == *'"network.peerConnectionEnabled":'*'"value":false'* ]]; then
         rtc_off=1
     fi
     if [[ $ext_flat == *'jid0-oFxt2GoakYukFl7Yp42Kq@jetpack'* ]] && (( ! rtc_off )); then
-        mark 提醒 "${name} 装有 WebRTC Control（TUN 下会失效）" 'TUN 无系统代理下它会回退放行 UDP 暴露国内 STUN 真实 IP：请卸载它，改设 media.peerconnection.enabled = false 或装 Disable WebRTC'
+        mark 提醒 "${name} 检测到 WebRTC Control 记录" '无法从扩展记录确认实际保护效果。请核实 STUN 的出口和通话需求'
     elif (( rtc_off )); then
         mark 通过 "${name} 已关闭 WebRTC" 'media.peerconnection.enabled = false'
     elif grep -Eq '^user_pref\("media\.peerconnection\.ice\.default_address_only",[[:space:]]*true\);' "$pfile" 2>/dev/null && grep -Eq '^user_pref\("media\.peerconnection\.ice\.no_host",[[:space:]]*true\);' "$pfile" 2>/dev/null; then
         mark 通过 "${name} 已限制 WebRTC 网卡暴露" 'default_address_only + no_host（注意国内 STUN 仍可能走直连，高风控场景建议关 media.peerconnection.enabled）'
     else
-        mark 提醒 "${name} 未关闭 WebRTC" '分流模式下网页可借国内 STUN 直连套出真实公网 IP：建议 about:config 设 media.peerconnection.enabled = false 或装 Disable WebRTC'
+        mark 提醒 "${name} 未关闭 WebRTC" '请核实 STUN 出口。若无需网页通话，可将 media.peerconnection.enabled 设为 false'
     fi
 }
-check_clock_skew() {
-    local ts=$1 now diff re_num='^[0-9]+$'
-    ts=${ts%%.*}
-    [[ $ts =~ $re_num ]] || return 0
-    now=$(date +%s)
-    diff=$(( now > ts ? now - ts : ts - now ))
-    if (( diff > 60 )); then mark 失败 '系统时间准确' "本机与标准时间相差 ${diff} 秒，会导致加密 DNS（DoH）和代理节点握手失败，请检查自动对时"
-    else mark 通过 '系统时间准确' "误差 ${diff} 秒"; fi
-}
-trace() { curl -s -m 15 "$1" 2>/dev/null; }
-kv() { sed -n "s/^$1=//p" <<< "$2" | head -1; }
-
 read_dual_exit_merge() {
     DE_MODE='' DE_CLASH='' DE_DEF=''
     local merge=$VERGE_DIR/profiles/Merge.yaml l re_de='^# setup-clash-ai dual-exit: mode=(all|split); clash=([^;]+); default=([^;]*)$'
@@ -570,6 +615,8 @@ check_overrides_and_sub_freshness() {
 
     if (( COMBINED_ACTIVE )) && [[ -n $CUR_FILE && -f $VERGE_DIR/profiles/$CUR_FILE ]]; then
         local comb_path=$VERGE_DIR/profiles/$CUR_FILE src_f sname supd now_s days re_num='^[0-9]+$'
+        if check_payloads "$comb_path"; then mark 通过 '订阅内容' '内联节点与过滤后的订阅一致'
+        else mark 失败 '订阅内容' '缺少来源、节点内容不同或含不安全配置，请同步节点或完整重跑'; fi
         now_s=$(date +%s)
         while IFS= read -r src_f; do
             [[ -n $src_f ]] || continue
@@ -586,34 +633,39 @@ check_overrides_and_sub_freshness() {
             if [[ $supd =~ $re_num ]] && (( supd > 0 && now_s - supd >= 1209600 )); then
                 days=$(( (now_s - supd) / 86400 ))
                 mark 提醒 '机场订阅长期未更新' "订阅「${sname}」已 ${days} 天未更新成功，请到订阅页点更新检查订阅链接是否失效（更新后运行 bash ${SCRIPT_NAME} --update-nodes 同步）"
-            elif [[ $VERGE_DIR/profiles/$src_f -nt $comb_path ]]; then
-                mark 提醒 '订阅有新节点未同步' "订阅「${sname}」更新过节点，运行 bash ${SCRIPT_NAME} --update-nodes 可将最新节点同步进组合配置"
             fi
         done < <(sed -n 's/^    # setup-clash-ai source-file:[[:space:]]*//p' "$comb_path" 2>/dev/null)
     fi
 }
 
 check_active_groups() {
-    (( SAFE_ACTIVE )) && return 0
     local now
+    if (( SAFE_ACTIVE )); then
+        [[ $(group_now GLOBAL) == REJECT ]] || mark 失败 '安全直连 GLOBAL' '未确认运行中 GLOBAL 选中 REJECT'
+        return
+    fi
+    if grep -q '^  - name: Claude$' "$VERGE_DIR/profiles/$CUR_FILE"; then
+        [[ -n $(group_now Claude) && -n $(group_now "$GROUP_CHAIN_FRONT") ]] ||
+            mark 失败 '链式策略组' '无法读取运行中的 Claude 或链式前置选择'
+    fi
     now=$(group_now Claude)
     if [[ -n $now ]]; then
-        if [[ $now == REJECT ]]; then mark 失败 'Claude 专属组选的节点' 'Claude 组还停在「拒绝」：到 Clash Verge 代理页给 Claude 组选一个链式落地节点'
+        if [[ $now == REJECT || $now == DIRECT || $now == PASS ]]; then mark 失败 'Claude 专属组选的节点' 'Claude 组还停在「拒绝」：到 Clash Verge 代理页给 Claude 组选一个链式落地节点'
         else mark 信息 'Claude 专属组选的节点' "$now"; fi
     fi
     now=$(group_now "$GROUP_CHAIN_FRONT")
     if [[ -n $now ]]; then
-        if [[ $now == REJECT ]]; then mark 失败 '「链式前置」选的中转节点' '「链式前置」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点'
+        if [[ $now == REJECT || $now == DIRECT || $now == PASS ]]; then mark 失败 '「链式前置」选的中转节点' '「链式前置」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点'
         else mark 信息 '「链式前置」选的中转节点' "$now"; fi
     fi
     now=$(group_now "$GROUP_CLAUDE_FRONT")
     if [[ -n $now ]]; then
-        if [[ $now == REJECT ]]; then mark 失败 '「Claude 前置入口」选的中转节点' '「Claude 前置入口」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点'
+        if [[ $now == REJECT || $now == DIRECT || $now == PASS ]]; then mark 失败 '「Claude 前置入口」选的中转节点' '「Claude 前置入口」还停在「拒绝」，链式落地节点无法连通：请给它选一个高速机场中转节点'
         else mark 信息 '「Claude 前置入口」选的中转节点' "$now"; fi
     fi
     now=$(group_now AI)
-    if [[ -z $now ]]; then mark 跳过 'AI 组选的节点' '读不到：Clash 没在运行，或者当前配置不是「组合配置」'
-    elif [[ $now == REJECT ]]; then mark 失败 'AI 组选的节点' 'AI 组还停在「拒绝」：到 Clash Verge 的代理页给 AI 组选一个节点'
+    if [[ -z $now ]]; then mark 失败 'AI 组选的节点' '读不到：Clash 没在运行，或者当前配置不是「组合配置」'
+    elif [[ $now == REJECT || $now == DIRECT || $now == PASS ]]; then mark 失败 'AI 组选的节点' 'AI 组还停在「拒绝」：到 Clash Verge 的代理页给 AI 组选一个节点'
     else mark 信息 'AI 组选的节点' "$now"; fi
     now=$(group_now "$GROUP_OTHER")
     [[ -n $now ]] && mark 信息 '「其他」组选的节点' "$now"
@@ -621,12 +673,14 @@ check_active_groups() {
 
 verify_common_configs_and_env() {
     local mode_arg=$1
-    if [[ -f $VERGE_DIR/config.yaml ]]; then
+    if [[ ! -f $VERGE_DIR/config.yaml ]]; then mark 失败 '基础配置' '文件缺失'
+    else
         local re_valid_stack='^(system|gvisor|mixed)$' mode_val tun_stack
         mode_val=$(unquote "$(sed -n 's/^mode:[[:space:]]*//p' "$VERGE_DIR/config.yaml" 2>/dev/null | head -1)")
-        if [[ $mode_val == direct ]]; then mark 失败 'Clash 运行模式' '当前处于「直连（direct）」模式，所有分流与防泄露规则均被跳过！请切回「规则（rule）」模式'
-        elif [[ $mode_val == global ]]; then mark 提醒 'Clash 运行模式' '当前处于「全局（global）」模式，国内网站也会走代理；日常建议保持「规则（rule）」模式'
-        elif [[ -n $mode_val ]]; then mark 通过 'Clash 运行模式' "${mode_val}（规则模式）"; fi
+        if [[ $mode_val == rule ]]; then mark 通过 '基础配置模式' rule
+        else mark 失败 '基础配置模式' '不是 rule，或无法读取'; fi
+        grep -Eq '^allow-lan:[[:space:]]*false[[:space:]]*$' "$VERGE_DIR/config.yaml" ||
+            mark 失败 '局域网共享' '无法确认基础配置明确关闭 allow-lan'
         tun_stack=$(unquote "$(awk '/^tun:/ { f=1; next } f && /^[^[:space:]]/ { f=0 } f && /^  stack:/ { sub(/^  stack:[[:space:]]*/, ""); print; exit }' "$VERGE_DIR/config.yaml" 2>/dev/null)")
         if [[ -n $tun_stack ]] && ! [[ $tun_stack =~ $re_valid_stack ]]; then
             mark 失败 'TUN 协议栈合法' "当前是 ${tun_stack}（非法值，会导致 TUN 启动失败），请重新运行脚本改为 mixed"
@@ -653,7 +707,8 @@ verify_common_configs_and_env() {
             fi
         fi
     fi
-    if [[ -f $VERGE_DIR/verge.yaml ]]; then
+    if [[ ! -f $VERGE_DIR/verge.yaml ]]; then mark 失败 'Verge 配置' '文件缺失'
+    else
         if grep -Eq '^enable_dns_settings:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/verge.yaml" 2>/dev/null; then
             mark 失败 'Clash Verge DNS 覆写已关闭' 'enable_dns_settings 为 true，会覆盖整套防泄露 DNS 分流！请关掉「DNS 覆写」或重新运行脚本'
         fi
@@ -664,111 +719,56 @@ verify_common_configs_and_env() {
     local ev ev_val env_px=''
     for ev in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
         eval "ev_val=\${$ev:-}"
-        [[ -n $ev_val ]] && env_px="${env_px}${env_px:+；}${ev}=${ev_val}"
+        [[ -n $ev_val ]] && env_px="${env_px}${env_px:+；}${ev}"
     done
     [[ -n $env_px ]] && mark 提醒 '环境变量代理残留' "检测到 ${env_px}，纯 TUN 模式下可能导致命令行或客户端连不上旧端口"
     check_overrides_and_sub_freshness
 }
 
-# split 双出口：分别下载 1 MB，看是哪块网卡在收（需各端提供 nic_rx_bytes 与 nic_is_up）
-test_split_exit() {
-    local kind url range want other what w0 o0 got w o detail probe
-    for kind in proxy direct; do
-        if [[ $kind == proxy ]]; then url='https://speed.cloudflare.com/__down?bytes=1048576' range='' want=$1 other=$2 what="代理流量走 Clash 出口（$1）"
-        else url='https://mirrors.aliyun.com/ubuntu/ls-lR.gz' range='0-1048575' want=$2 other=$1 what="直连流量走默认出口（$2）"; fi
-        w0=$(nic_rx_bytes "$want"); o0=$(nic_rx_bytes "$other")
-        got=$(curl -s -o /dev/null -m 30 ${range:+-r "$range"} -w '%{size_download}' "$url" 2>/dev/null); got=${got%%.*}; got=${got:-0}
-        w=$(( ${w0:+$(nic_rx_bytes "$want")} - ${w0:-0} )); o=$(( ${o0:+$(nic_rx_bytes "$other")} - ${o0:-0} ))
-        detail="$want 收到 $(( w / 1024 )) KB，$other 收到 $(( o / 1024 )) KB"
-        if (( got < 524288 )); then mark 跳过 "$what" "下载没成功（只下到 $(( got / 1024 )) KB）"
-        elif (( w * 10 >= got * 9 && o * 2 < got )); then mark 通过 "$what" "$detail"
-        elif [[ $kind == direct ]] && (( o * 10 >= got * 9 )); then
-            if ! nic_is_up "$want"; then
-                mark 通过 "默认出口（$want）未连接已自动切备用" "$detail（已正常改走 $other）"
-            else
-                probe=$(curl --interface "$want" -s -o /dev/null -m 4 -w '%{http_code}' 'https://223.5.5.5/resolve?name=qq.com&type=A' 2>/dev/null)
-                if [[ $probe != 200 ]]; then mark 通过 "默认出口（$want）断外网已自动切备用" "$detail（当前不通外网，已正常改走 $other）"
-                else mark 失败 "$what" "$detail"; fi
-            fi
-        else mark 失败 "$what" "$detail"; fi
-    done
-}
-
-# 公共连通性与 DNS 接管探测（需各端提供 dns_a、route_if、nic_tx_bytes；结果把 DNS 查询结果留在 LAST_DNS_A）
-verify_tunnel_probes() {
-    local tun_if=$1 mode=$2 clash_if=$3 def_if=$4
-    local c a='' sys_a before=0 dev sent w gl dual_text=否
-    LAST_DNS_A=''
-    [[ $mode == all ]] && dual_text="all（开 TUN 时一切走 ${clash_if}，关 TUN 走 ${def_if}）"
-    [[ $mode == split ]] && dual_text="split（代理走 ${clash_if}，直连走 ${def_if}）"
+# 仅查询本地控制接口与文件。离线检查不能证明实际网络出口或请求拦截。
+verify_local_state() {
+    local tun_if=$1 profile runtime
     read_active_profile_state
-    say ''
-    say "TUN：$([[ -n $tun_if ]] && echo "开（${tun_if}）" || echo 关)；当前配置：${CUR_NAME:-未知}；双出口：$dual_text" "$CYAN"
-    if (( ! COMBINED_ACTIVE && ! SAFE_ACTIVE )); then
-        mark 失败 '当前启用的配置' "当前是「${CUR_NAME:-$CUR_UID}」，不是「组合配置」或「安全直连」，分流与防泄露规则未生效：请到订阅页启用「组合配置」"
+    say "离线检查：当前配置 ${CUR_NAME:-未知}，TUN ${tun_if:-未检测到}。不发起外网请求。" "$CYAN"
+    [[ -n $tun_if ]] || mark 失败 'TUN' '未检测到预期虚拟网卡'
+    runtime=$(api /configs) && perl -MJSON::PP -0777 -e '
+        my $c = decode_json(<STDIN>);
+        exit !(($c->{mode} // "") eq "rule" && defined $c->{"allow-lan"} && !$c->{"allow-lan"} && $c->{tun}{enable});
+    ' <<< "$runtime" 2>/dev/null &&
+        mark 通过 '本地控制接口' 'rule、TUN 开启、allow-lan 关闭' ||
+        mark 失败 '本地控制接口' '无法确认运行中的模式、TUN 或共享设置'
+    profile=$VERGE_DIR/profiles/$CUR_FILE
+    if (( ! SAFE_ACTIVE && ! COMBINED_ACTIVE )); then
+        mark 失败 '当前配置' '没有识别到组合配置或安全直连'
+        return
+    fi
+    if ! grep -q '^mode: rule$' "$profile" || ! grep -q '^allow-lan: false$' "$profile"; then
+        mark 失败 '当前配置' '模式或局域网共享设置不符，请完整重跑'
+    fi
+    local dns_state
+    if dns_state=$(perl -e "$MOBILE_CHAIN_PL" -- check-dns-group "$profile"); then
+        case $dns_state in
+            legacy) mark 提醒 '旧版 DNS 策略组' '完整重跑即可让普通境外解析跟随「其他」。--update-nodes 仅刷新节点。' ;;
+            dangling) mark 失败 'DNS 策略组' '存在没有对应策略组的 DNS 出口引用，请完整重跑。' ;;
+        esac
+    else
+        mark 失败 'DNS 策略组' '无法核对 DNS 出口引用'
+    fi
+    if (( SAFE_ACTIVE )); then
+        grep -q '^  - GEOSITE,google,REJECT$' "$profile" &&
+        grep -q '^  - RULE-SET,claude-core,REJECT$' "$profile" &&
+        grep -q '^  - RULE-SET,ai-core,REJECT$' "$profile" &&
+        grep -A2 '^  - name: GLOBAL$' "$profile" | grep -q '^    proxies: \[REJECT\]$' ||
+            mark 失败 '安全直连关键规则' '不符合通用安全直连配置，定制版本需单独验收'
+    else
+        local target=AI
+        grep -q '^  - name: Claude$' "$profile" && target=Claude
+        grep -qx "  - RULE-SET,claude-core,$target" "$profile" &&
+        grep -qx "  - RULE-SET,ai-auth,$target" "$profile" &&
+        grep -qx '  - GEOSITE,google,AI' "$profile" ||
+            mark 失败 '组合配置关键规则' '目标组不符合当前版本，请完整重跑'
     fi
     check_active_groups
-    if [[ -n $tun_if ]]; then
-        if (( SAFE_ACTIVE )); then
-            if [[ -z $(trace https://claude.ai/cdn-cgi/trace) ]]; then mark 通过 '安全直连已拦截 AI（claude.ai）' '连接已拒绝，未用真实 IP 发出'
-            else mark 失败 '安全直连未拦住 AI' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式'; fi
-            if [[ -z $(curl -sI -m 8 https://withpersona.com/ 2>/dev/null) ]]; then mark 通过 '安全直连已拦截 KYC（withpersona.com）' '连接已拒绝，未用真实 IP 发出'
-            else mark 失败 '安全直连未拦住 KYC' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式'; fi
-            if [[ -z $(curl -sI -m 8 https://www.google.com/generate_204 2>/dev/null) ]]; then mark 通过 '安全直连已拦截 Google' '连接已拒绝，未用真实 IP 发出'
-            else mark 失败 '安全直连未拦住 Google' '拿到响应：请确认首页处于「规则」模式，不要切到「直连」模式'; fi
-            c=$(curl -s -m 12 https://myip.ipip.net 2>/dev/null)
-            if [[ -n $c ]]; then mark 通过 '其余网站与国内必应正常直连' "$(trim "$c")"; else mark 失败 '其余网站正常直连' '没有响应'; fi
-        else
-            [[ $mode == all && -n $def_if ]] && before=$(nic_tx_bytes "$def_if")
-            c=$(trace https://claude.ai/cdn-cgi/trace)
-            if [[ -z $c ]]; then mark 失败 'Claude 走 AI 节点' '没有响应：AI 组是不是还停在「拒绝」？'
-            elif [[ $(kv loc "$c") =~ ^(CN|HK|MO|RU|IR|KP)$ ]]; then mark 失败 'Claude 走 AI 节点' "出口 $(kv ip "$c") 在 $(kv loc "$c")，这个地区不支持 AI"
-            else mark 通过 'Claude 走 AI 节点' "出口 $(kv ip "$c")，地区 $(kv loc "$c")"; fi
-            c=$(trace https://challenges.cloudflare.com/cdn-cgi/trace)
-            if [[ -z $c ]]; then mark 失败 'Cloudflare 验证码走 AI 节点' '没有响应：AI 组是不是还停在「拒绝」？'
-            elif [[ $(kv loc "$c") =~ ^(CN|HK|MO|RU|IR|KP)$ ]]; then mark 失败 'Cloudflare 验证码走 AI 节点' "出口 $(kv ip "$c") 在 $(kv loc "$c")，未走支持 AI 的节点"
-            else mark 通过 'Cloudflare 验证码走 AI 节点' "出口 $(kv ip "$c")，地区 $(kv loc "$c")"; fi
-            gl=$(curl -s -m 15 -A "$VERIFY_UA" -H 'Accept-Language: en-US' https://www.youtube.com/ 2>/dev/null | grep -oE '"GL":"[A-Z]{2}"' | head -1 | cut -d'"' -f4)
-            if [[ -z $gl ]]; then mark 跳过 'Google 认定的地区' '没取到（YouTube 没有响应）'
-            elif [[ $gl =~ ^(CN|HK|MO)$ ]]; then mark 失败 'Google 认定的地区' "Google 认为你在 ${gl}，Gemini 等 Google AI 可能用不了：给 AI 组换一个未被 Google 送中的节点"
-            else mark 通过 'Google 认定的地区' "${gl}（Google 全系均走 AI 层）"; fi
-            c=$(trace https://www.cloudflare.com/cdn-cgi/trace)
-            if [[ -n $c ]]; then mark 信息 '其他网站的出口' "$(kv ip "$c")，地区 $(kv loc "$c")（应是「其他」层所选节点）"; check_clock_skew "$(kv ts "$c")"; else mark 失败 '其他网站的出口' '没有响应'; fi
-            c=$(curl -s -m 12 https://myip.ipip.net 2>/dev/null)
-            if [[ -n $c ]]; then mark 信息 '国内网站直连' "$(trim "$c")"; else mark 失败 '国内网站直连' '没有响应'; fi
-            a=$(dns_a claude.ai); LAST_DNS_A=$a
-            if [[ $a == 198.18.* ]]; then mark 通过 'DNS 被 Clash 接管' "查询拿到假 IP $a"; else mark 失败 'DNS 被 Clash 接管' "拿到的是 ${a:-（没有结果）}"; fi
-            if [[ $OS_KIND == macos ]]; then
-                sys_a=$(dscacheutil -q host -a name "verify-$RANDOM$RANDOM.claude.ai" 2>/dev/null | awk '$1 == "ip_address:" { print $2; exit }')
-                if [[ $sys_a == 198.18.* ]]; then mark 通过 '系统 DNS 也被 Clash 接管' "系统解析拿到假 IP $sys_a"
-                else mark 失败 '系统 DNS 也被 Clash 接管' "系统解析拿到的是 ${sys_a:-（没有结果）}：系统 DNS 绕过了 Clash，查询会泄露、结果可能被污染。在 Clash Verge 里关掉再打开一次 TUN（它开 TUN 时会临时接管系统 DNS）"; fi
-            fi
-            if command -v dig >/dev/null 2>&1; then
-                w=$(dig +short TXT whoami.ds.akahelp.net 2>/dev/null | tr -d '"' | grep '^ecs' | tr '\n' ' ')
-                if [[ -n $w ]]; then mark 信息 'Clash 自己的境外查询出口' "$w"; else mark 跳过 'Clash 自己的境外查询出口' '查询没有返回'; fi
-            else
-                mark 跳过 'Clash 自己的境外查询出口' '没有 dig'
-            fi
-            if [[ $mode == all && -n $def_if ]]; then
-                sent=$(( $(nic_tx_bytes "$def_if") - ${before:-0} ))
-                if (( sent < 65536 )); then mark 通过 "默认出口（${def_if}）基本不发数据" "测试期间只发出 $(( sent / 1024 )) KB"
-                else mark 失败 "默认出口（${def_if}）基本不发数据" "测试期间发出 $(( sent / 1024 )) KB"; fi
-            fi
-            if [[ $mode == split && -n $def_if ]]; then test_split_exit "$clash_if" "$def_if"; fi
-        fi
-    else
-        mark 跳过 'Claude / DNS 相关检查' 'TUN 关着时这些请求会直连出去，所以不测；打开 TUN 后再运行一次 --verify'
-        c=$(trace https://www.cloudflare.com/cdn-cgi/trace)
-        if [[ -n $c ]]; then mark 信息 'TUN 关时的出口' "$(kv ip "$c")，地区 $(kv loc "$c")（应是本地网络）"; check_clock_skew "$(kv ts "$c")"; fi
-        if [[ -n $mode ]]; then
-            dev=$(route_if 1.1.1.1)
-            if [[ -n $dev ]] && { [[ -n $def_if && $dev == "$def_if" ]] || [[ -z $def_if && $dev != "$clash_if" ]]; }; then
-                mark 通过 "TUN 关时走默认出口（${def_if}）" "系统选 $dev"
-            else
-                mark 失败 "TUN 关时走默认出口（${def_if}）" "系统选 ${dev:-（没有路由）}"
-            fi
-        fi
-    fi
 }
 
 {{BUILD:SH_TEMPLATES}}
@@ -859,6 +859,15 @@ select_subscriptions_and_ai() {
     (( any_ai )) || die 'AI 层一个节点都没有，请换关键词重新运行。'
 }
 
+without_adblock() {
+    awk '
+        /^  # .*广告拦截/ || /^  # 广告开关/ || /^  - RULE-SET,loyal-reject,/ { next }
+        /^  - name: 广告拦截$/ || /^  loyal-reject:$/ { skip=1; next }
+        skip && /^    / { next }
+        { skip=0; print }
+    '
+}
+
 build_and_validate_profiles() {
     local i p k prov='' payload block use private_dns ad_proxies bind='' ai_filter ai_exclude
     local split_proxy_items='' top_proxies='' chain_groups='' ai_proxies='[REJECT]' claude_target='AI'
@@ -877,19 +886,19 @@ build_and_validate_profiles() {
         quoted+=("$(yq "$k")")
     done
     use="[$(join_by ', ' "${quoted[@]}")]"
-    if [[ $ADBLOCK == on ]]; then ad_proxies='[REJECT, PASS]'; else ad_proxies='[PASS, REJECT]'; fi
+    ad_proxies='[REJECT, PASS]'
     if [[ $DUAL_EXIT == split ]]; then
         printf -v split_proxy_items "  - name: 直连-默认\n    type: direct\n    interface-name: %s\n  - name: 直连-备用\n    type: direct\n    interface-name: %s\n" \
             "$(yq "$DEFAULT_IF")" "$(yq "$CLASH_IF")"
-        printf -v split_group "  # 直连层：优先走默认出口，拔线或断外网后 15 秒内自动切到备用网卡，恢复后自动切回。\n  - name: 直连\n    type: fallback\n    lazy: false\n    proxies: [直连-默认, 直连-备用]\n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'\n    expected-status: 200\n    interval: 15\n"
+        printf -v split_group "  # 直连层：优先走默认出口，使用时每 120 秒检测，切换与恢复可能有延迟。\n  - name: 直连\n    type: fallback\n    lazy: true\n    proxies: [直连-默认, 直连-备用]\n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'\n    expected-status: 200\n    interval: 120\n"
         direct_target='直连'
         proxy_dns="['https://223.5.5.5/dns-query#直连-备用', 'https://1.12.12.12/dns-query#直连-备用']"
         direct_dns="['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        private_dns="$(yq "${LAN_DNS}#直连"), 'https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连'"
+        private_dns="$(yq "${LAN_DNS}#直连")"
     elif [[ $DUAL_EXIT == all ]]; then
-        private_dns="$(yq "$LAN_DNS"), 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
+        private_dns="$(yq "$LAN_DNS")"
     else
-        private_dns="'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
+        private_dns="'system'"
     fi
     if [[ -n $split_proxy_items || -n $CHAIN_YAML_ITEMS ]]; then
         top_proxies="proxies:"$'\n'"${split_proxy_items}${CHAIN_YAML_ITEMS}"$'\n'
@@ -898,7 +907,7 @@ build_and_validate_profiles() {
         local front_grp claude_grp
         printf -v front_grp "  # 链式前置入口：选一个高速机场节点给独享落地节点做中转（目标网站看到的仍是独享落地 IP；首项 REJECT 防漏）。\n  - name: 链式前置\n    type: select\n    proxies: [REJECT]\n    use: %s\n" "$use"
         if (( ENABLE_CLAUDE_GROUP )); then
-            printf -v claude_grp "  # Claude 独占锁死组：仅允许走指定的链式独享落地节点或 REJECT，绝不回退到共享机场节点。\n  - name: Claude\n    type: select\n    proxies: [%s, REJECT]\n" "$CHAIN_NAMES_QUOTED"
+            printf -v claude_grp "  # Claude 独占锁死组：仅允许走指定的链式独享落地节点或 REJECT，绝不回退到共享机场节点。\n  - name: Claude\n    type: select\n    proxies: [REJECT, %s]\n" "$CHAIN_NAMES_QUOTED"
             chain_groups="${claude_grp}${front_grp}"
             ai_proxies="[REJECT, Claude, ${CHAIN_NAMES_QUOTED}]"
             claude_target='Claude'
@@ -910,7 +919,7 @@ build_and_validate_profiles() {
     fi
     if (( GAME_ACCEL )); then
         printf -v game_group "  # 游戏防串流兜底：加速器正常钩住游戏时流量在驱动层直通加速器，不进此处；一旦忘开加速器或漏钩，默认 REJECT 拒连提醒（想裸连可切直连），绝不掉进共享机场节点触发联机封号。\n  - name: 游戏防串流\n    type: select\n    proxies: [REJECT, %s]\n" "$direct_target"
-        printf -v game_rules "  # 游戏防串流：加速器漏钩或忘开时拦下游戏连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。\n  - DST-PORT,25565,游戏防串流\n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流\n"
+        printf -v game_rules "  # 海外游戏防串流：加速器漏钩或忘开时拦下非国内/局域网的海外 MC / Hypixel 连接（保留 80/443 正常浏览官网论坛），防误走共享机场 IP 封号。\n  - AND,((DOMAIN-SUFFIX,hypixel.net),(NOT,((OR,((DST-PORT,80),(DST-PORT,443)))))),游戏防串流\n  - DST-PORT,25565,游戏防串流\n"
     fi
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
@@ -934,15 +943,15 @@ build_and_validate_profiles() {
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     local safe_proxies='' safe_group='' safe_target='DIRECT' safe_rule_proxy=''
     local safe_dns="['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
-    local safe_private_dns="'system', 'https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'"
+    local safe_private_dns="'system'"
     if [[ $DUAL_EXIT != no ]]; then
         printf -v safe_proxies "# 双出口下显式绑定两块网卡的直连出口：无论插着默认出口还是只连着 Clash 出口（例如离开校园网只用普通 Wi-Fi），「直连」组都会自动选能通的那块。\nproxies:\n  - name: 直连-默认\n    type: direct\n    interface-name: %s\n  - name: 直连-备用\n    type: direct\n    interface-name: %s\n\n" \
             "$(yq "$DEFAULT_IF")" "$(yq "$CLASH_IF")"
-        printf -v safe_group "  - name: 直连\n    type: fallback\n    lazy: false\n    proxies: [直连-默认, 直连-备用]\n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'\n    expected-status: 200\n    interval: 15\n"
+        printf -v safe_group "  - name: 直连\n    type: fallback\n    lazy: true\n    proxies: [直连-默认, 直连-备用]\n    url: 'https://223.5.5.5/resolve?name=qq.com&type=A'\n    expected-status: 200\n    interval: 120\n"
         safe_target='直连'
         safe_rule_proxy=$'\n    proxy: 直连'
         safe_dns="['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        safe_private_dns="$(yq "${LAN_DNS}#直连"), 'https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连'"
+        safe_private_dns="$(yq "${LAN_DNS}#直连")"
     fi
     expand_shared "$SAFE_TEMPLATE"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PROXIES}}' "$safe_proxies"; SAFE_PROFILE_TEXT=$REPLY_STR
@@ -953,45 +962,53 @@ build_and_validate_profiles() {
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_DNS}}' "$safe_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_PRIVATE_DNS}}' "$safe_private_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
 
+    if [[ $ADBLOCK != on ]]; then
+        PROFILE_TEXT=$(without_adblock <<< "$PROFILE_TEXT") || die '移除广告规则失败。'
+        SAFE_PROFILE_TEXT=$(without_adblock <<< "$SAFE_PROFILE_TEXT") || die '移除广告规则失败。'
+    fi
     # 用内核检查生成的两份配置
-    local mihomo='' check safe_check out
+    validate_profiles || exit 1
+    (( DRY_RUN )) && exit 0
+    return 0
+}
+
+validate_profiles() (
+    local mihomo check safe_check='' out k
     mihomo=$(find_mihomo)
     check=$(mktemp "${TMPDIR:-/tmp}/combined-profile.XXXXXX") || die '建不了临时文件。'
-    safe_check=$(mktemp "${TMPDIR:-/tmp}/safe-direct.XXXXXX") || { rm -f "$check"; die '建不了临时文件。'; }
-    printf '%s\n' "$PROFILE_TEXT" > "$check"
-    printf '%s\n' "$SAFE_PROFILE_TEXT" > "$safe_check"
+    trap 'rm -f "$check" "$safe_check"' EXIT
+    safe_check=$(mktemp "${TMPDIR:-/tmp}/safe-direct.XXXXXX") || die '建不了临时文件。'
+    printf '%s\n' "$PROFILE_TEXT" > "$check" && printf '%s\n' "$SAFE_PROFILE_TEXT" > "$safe_check" || die '临时配置写入失败。'
     if [[ -n $mihomo ]]; then
         for k in "$check" "$safe_check"; do
-            out=$("$mihomo" -t -d "$VERGE_DIR" -f "$k" 2>&1)
-            [[ $out == *'test is successful'* ]] || { rm -f "$check" "$safe_check"; die "内核检查没通过（${k##*/}），什么都没改："$'\n'"$out"; }
+            out=$("$mihomo" -t -d "$VERGE_DIR" -f "$k" 2>&1) &&
+                [[ $out == *'test is successful'* ]] || die '内核检查未通过，未发布配置。'
         done
         say '内核检查通过（组合配置 + 安全直连）。' "$GREEN"
     else
         say '没找到 verge-mihomo，跳过内核检查（可用 --mihomo 指定内核路径）。' "$YELLOW"
     fi
-
     if (( DRY_RUN )); then
-        local preview="${TMPDIR:-/tmp}/Combined-Profile.preview.yaml" safe_preview="${TMPDIR:-/tmp}/Safe-Direct.preview.yaml"
-        mv -f "$check" "$preview"
-        mv -f "$safe_check" "$safe_preview"
-        say "演练结束，生成的配置在 ${preview} 和 ${safe_preview}，什么都没改。" "$GREEN"
-        [[ -n $EXPORT_MOBILE ]] && export_mobile "$EXPORT_MOBILE" "$preview"
-        exit 0
+        if [[ -n $EXPORT_MOBILE ]]; then export_mobile "$EXPORT_MOBILE" "$check" || exit 1; fi
+        say '演练结束，未写入 Clash 配置，退出时清理临时文件。' "$GREEN"
     fi
-    rm -f "$check" "$safe_check"
-}
+)
 
 download_missing_rulesets() {
     mkdir -p "$VERGE_DIR/ruleset"
-    local i dest url code
+    local i dest url code tmp
     for i in "${!RULE_FILES[@]}"; do
+        [[ $ADBLOCK != on && ${RULE_FILES[i]} == loyal-reject.yaml ]] && continue
         dest="$VERGE_DIR/ruleset/${RULE_FILES[i]}"
         [[ -s $dest ]] && continue
         say "  下载规则集 ${RULE_FILES[i]}…"
         for url in "${RULE_RAW[i]}" "${RULE_CDN[i]}"; do
-            code=$(curl -s -L --connect-timeout 5 -m 25 -o "$dest" -w '%{http_code}' "$url" 2>/dev/null)
-            [[ $code == 200 && -s $dest ]] && break
-            rm -f "$dest"
+            tmp=$(mktemp "$dest.tmp.XXXXXX") || die '无法创建规则集临时文件。'
+            if code=$(curl -q -s -L --proto '=https' --connect-timeout 5 -m 25 -o "$tmp" -w '%{http_code}' "$url" 2>/dev/null) &&
+               [[ $code == 200 && -s $tmp && ! -L $dest && ! -d $dest ]] && mv -f "$tmp" "$dest"; then
+                break
+            fi
+            rm -f "$tmp"
         done
         if [[ -s $dest ]]; then say '    已下载'; else say '    没下到，Clash 启动后会自己经代理下载' "$YELLOW"; fi
     done
@@ -1033,7 +1050,7 @@ write_verge_and_profiles() {
         if (( GAME_ACCEL )); then printf '# setup-clash-ai game-accel: true\n'; fi
         if [[ $DUAL_EXIT != no ]]; then printf '# 双出口的设置（--verify 读这一行，别改）\n# setup-clash-ai dual-exit: mode=%s; clash=%s; default=%s\n' "$DUAL_EXIT" "$CLASH_IF" "$DEFAULT_IF"; fi
         if [[ $DUAL_EXIT == all ]]; then printf '# 双出口 all：Clash 的所有出站都从这块网卡出去\ninterface-name: %s\n' "$CLASH_IF"; fi
-    } > "$merge_path" || die '写全局扩展覆写配置失败。'
+    } | atomic_write "$merge_path" || die '写全局扩展覆写配置失败。'
     gs=$VERGE_DIR/profiles/Script.js
     if [[ -f $gs && $(grep -v '^[[:space:]]*//' "$gs" | tr -d '[:space:]') != 'functionmain(config,profileName){returnconfig;}' ]]; then
         say '注意：全局扩展脚本（profiles/Script.js）不是默认内容，它可能改写规则或 DNS，请检查。' "$YELLOW"
@@ -1046,12 +1063,12 @@ write_verge_and_profiles() {
         first=''; IFS= read -r first < "$VERGE_DIR/profiles/${SUB_FILE[i]}" || true
         first=${first#$'\xef\xbb\xbf'}
         [[ $first == "$PROFILE_MARKER"* && $existing -lt 0 ]] && existing=$i
-        [[ $first == "$SAFE_DIRECT_MARKER"* && $existing_safe -lt 0 ]] && existing_safe=$i
+        [[ $first == "$SAFE_DIRECT_MARKER（由 $SCRIPT_NAME 生成）"* && $existing_safe -lt 0 ]] && existing_safe=$i
     done
     load_lines "$VERGE_DIR/profiles.yaml"
     if (( existing >= 0 )); then
         uid=${SUB_UID[existing]} file=${SUB_FILE[existing]}
-        cp -p "$VERGE_DIR/profiles/$file" "$backup/profiles/"
+        cp "$VERGE_DIR/profiles/$file" "$backup/profiles/" || die '备份配置失败。'
         say "更新已有的组合配置（${file}）"
     else
         uid="L$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 11)"
@@ -1068,11 +1085,11 @@ write_verge_and_profiles() {
         LINES=("${LINES[@]:0:insert_at}" "${item[@]}" "${LINES[@]:insert_at}")
         say "新建组合配置（${file}）"
     fi
-    printf '%s\n' "$PROFILE_TEXT" > "$VERGE_DIR/profiles/$file" || die '写组合配置失败。'
+    printf '%s\n' "$PROFILE_TEXT" | atomic_write "$VERGE_DIR/profiles/$file" || die '写组合配置失败。'
 
     if (( existing_safe >= 0 )); then
         safe_uid=${SUB_UID[existing_safe]} safe_file=${SUB_FILE[existing_safe]}
-        cp -p "$VERGE_DIR/profiles/$safe_file" "$backup/profiles/"
+        cp "$VERGE_DIR/profiles/$safe_file" "$backup/profiles/" || die '备份配置失败。'
         say "更新已有的安全直连配置（${safe_file}）"
     else
         while true; do
@@ -1080,7 +1097,7 @@ write_verge_and_profiles() {
             [[ $safe_uid != "$uid" ]] && break
         done
         safe_file="$safe_uid.yaml"
-        local -a safe_item=("- uid: $safe_uid" '  type: local' "  name: $SAFE_DIRECT_NAME" "  file: $safe_file" '  desc: 纯直连且封死 AI / KYC / Google（保持规则模式与 TUN 开启）' "  updated: $(date +%s)")
+        local -a safe_item=("- uid: $safe_uid" '  type: local' "  name: $SAFE_DIRECT_NAME" "  file: $safe_file" '  desc: 拒绝规则覆盖的 AI / KYC / Google 请求，其他流量直连（保持规则模式与 TUN 开启）' "  updated: $(date +%s)")
         items_at=-1
         for i in "${!LINES[@]}"; do
             [[ ${LINES[i]} =~ ^items:[[:space:]]*\[\][[:space:]]*$ ]] && LINES[i]='items:'
@@ -1092,13 +1109,13 @@ write_verge_and_profiles() {
         LINES=("${LINES[@]:0:insert_at}" "${safe_item[@]}" "${LINES[@]:insert_at}")
         say "新建安全直连配置（${safe_file}）"
     fi
-    printf '%s\n' "$SAFE_PROFILE_TEXT" > "$VERGE_DIR/profiles/$safe_file" || die '写安全直连配置失败。'
+    printf '%s\n' "$SAFE_PROFILE_TEXT" | atomic_write "$VERGE_DIR/profiles/$safe_file" || die '写安全直连配置失败。'
 
     cur=-1; for i in "${!LINES[@]}"; do [[ ${LINES[i]} == current:* ]] && { cur=$i; break; }; done
     if (( cur >= 0 )); then LINES[cur]="current: $uid"; else LINES=("current: $uid" "${LINES[@]}"); fi
     save_lines "$VERGE_DIR/profiles.yaml" || die '写 profiles.yaml 失败。'
 
-    [[ -n $EXPORT_MOBILE ]] && export_mobile "$EXPORT_MOBILE" "$VERGE_DIR/profiles/$file"
+    if [[ -n $EXPORT_MOBILE ]]; then export_mobile "$EXPORT_MOBILE" "$VERGE_DIR/profiles/$file" || exit 1; fi
 
     # 脚本替用户退出过 Clash Verge 的话，现在重新打开并等待内核加载组合配置
     if (( REOPEN )); then
@@ -1115,14 +1132,31 @@ preflight_and_dispatch() {
         die '请用普通用户运行，不要加 sudo：配置在你自己的用户目录里，需要管理员的步骤脚本会自己调用 sudo。'
     fi
     [[ -f $VERGE_DIR/profiles.yaml ]] || die "找不到 Clash Verge 的配置目录 ${VERGE_DIR}。请先安装 Clash Verge Rev 并至少打开一次。"
+    # 自定义目录与系统设置隔离，避免测试目录意外改动宿主机。
+    if [[ -n $CLASH_DIR ]]; then
+        SKIP_SYSTEM=1
+        [[ $VERGE_DIR == /* ]] || VERGE_DIR=$PWD/$VERGE_DIR
+        if (( EUID == 0 )) && [[ ! -O $VERGE_DIR ]]; then die '请使用配置目录所属的普通用户运行。'; fi
+    fi
+    local path
+    for path in "${VERGE_DIR%/}" "$VERGE_DIR"/{profiles,ruleset,profiles.yaml,config.yaml,verge.yaml,profiles/Merge.yaml,profiles/Script.js} "$VERGE_DIR"/ruleset/*.yaml; do
+        [[ ! -L $path ]] || die '检测到配置或规则集符号链接，已停止。'
+    done
+    perl -MEncode -MJSON::PP -MMIME::Base64 -e 1 >/dev/null 2>&1 || die '需要安装 Perl、Encode、JSON::PP 与 MIME::Base64。'
+    if [[ $CHAIN_NODES == - ]]; then
+        CHAIN_NODES=''
+        IFS= read -r -s CHAIN_NODES || [[ -n $CHAIN_NODES ]] || die '标准输入没有提供链式节点。'
+        [[ -n $(trim "$CHAIN_NODES") ]] || die '标准输入没有提供链式节点。'
+    fi
+    read_subscriptions
     if (( VERIFY )); then verify; exit $?; fi
     if (( UPDATE_NODES )); then
-        update_nodes
-        [[ -n $EXPORT_MOBILE ]] && export_mobile "$EXPORT_MOBILE"
+        update_nodes || exit 1
+        if [[ -n $EXPORT_MOBILE ]]; then export_mobile "$EXPORT_MOBILE" || exit 1; fi
         exit 0
     fi
     if [[ -n $EXPORT_MOBILE ]] && (( ! FULL_SETUP_SET )); then
-        export_mobile "$EXPORT_MOBILE"
+        export_mobile "$EXPORT_MOBILE" || exit 1
         exit 0
     fi
     say '=== Clash Verge 分流配置：安全连接 AI、合理分流、安全连接代理 ===' "$CYAN"
@@ -1149,12 +1183,12 @@ check_tun_yaml_format() {
 
 create_backup_dir() {
     local k
-    BACKUP_DIR="$VERGE_DIR/setup-backup-$(date +%Y%m%d-%H%M%S)"
+    BACKUP_DIR=$(mktemp -d "$VERGE_DIR/setup-backup-$(date +%Y%m%d-%H%M%S).XXXXXX") || die '创建备份目录失败。'
     mkdir -p "$BACKUP_DIR/profiles" || die "建不了备份目录 ${BACKUP_DIR}，什么都没改。"
     for k in config.yaml verge.yaml profiles.yaml; do
-        [[ -f $VERGE_DIR/$k ]] && { cp -p "$VERGE_DIR/$k" "$BACKUP_DIR/" || die "备份 $k 失败，什么都没改。"; }
+        [[ -f $VERGE_DIR/$k ]] && { cp "$VERGE_DIR/$k" "$BACKUP_DIR/" || die "备份 $k 失败，什么都没改。"; }
     done
-    [[ -f $VERGE_DIR/profiles/Merge.yaml ]] && { cp -p "$VERGE_DIR/profiles/Merge.yaml" "$BACKUP_DIR/profiles/" || die '备份 Merge.yaml 失败，什么都没改。'; }
+    [[ -f $VERGE_DIR/profiles/Merge.yaml ]] && { cp "$VERGE_DIR/profiles/Merge.yaml" "$BACKUP_DIR/profiles/" || die '备份 Merge.yaml 失败，什么都没改。'; }
 }
 
 print_finish_steps() {
@@ -1171,7 +1205,7 @@ print_finish_steps() {
     say '     「其他」组选日常代理节点即可（Google / Gemini 与 Cloudflare 验证码已归入 AI 组，「其他」组选低倍率或香港节点也不影响 AI）。'
     if (( tun_on )); then say '  3. 确认首页的「虚拟网卡模式」（TUN）开着（现在是开的）。'
     else say '  3. 回首页打开「虚拟网卡模式」（TUN；第一次会要求安装服务）。'; fi
-    say '     不使用代理时，在「订阅」页点一下「安全直连」（保持「规则」模式与 TUN 开启，勿切首页的「直连」模式），即可直连上网并封死 AI / KYC / Google 防泄露。'
+    say '     不使用代理时，在「订阅」页点一下「安全直连」（保持「规则」模式与 TUN 开启，勿切首页的「直连」模式），它只拦截匹配拒绝规则的请求。'
     say "     日后在 Clash Verge 更新了机场订阅时，运行  bash ${SCRIPT_NAME} --update-nodes  即可同步新节点。"
     say "  然后运行  bash ${SCRIPT_NAME} --verify  检查。"
 }

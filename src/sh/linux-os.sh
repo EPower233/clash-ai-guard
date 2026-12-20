@@ -8,11 +8,6 @@ detect_dns() {
     [[ -n $d ]] || d=$(ip -4 route show default dev "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit }}')
     printf '%s' "$d"
 }
-dns_a() {
-    if command -v dig >/dev/null 2>&1; then dig +short +time=3 +tries=1 @223.5.5.5 "$1" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1
-    elif command -v nslookup >/dev/null 2>&1; then nslookup "$1" 223.5.5.5 2>/dev/null | awk '/^Address: /{print $2}' | grep -E '^[0-9.]+$' | head -1
-    else getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}'; fi
-}
 
 CLASH_BIN=''
 CLASH_ENV=()
@@ -96,7 +91,7 @@ verify() {
             [[ -e $d/device && $n != "$clash_if" ]] && nic_is_up "$n" && { def_if=$n; break; }
         done
     fi
-    verify_tunnel_probes "$tun_if" "$mode" "$clash_if" "$def_if"
+    verify_local_state "$tun_if"
     # 组合配置只走 IPv4：物理网卡上有公网 IPv6 或 IPv6 默认路由时，流量和 WebRTC 可能绕过 Clash
     v6='' v6rt=''
     for d in /sys/class/net/*; do
@@ -108,20 +103,14 @@ verify() {
     if [[ -n $v6 ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "$v6 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它（NetworkManager：nmcli connection modify 连接名 ipv6.method disabled）"
     elif [[ -n $v6rt ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "存在经 $v6rt 出去的 IPv6 默认路由，可能绕过 Clash。请关掉 $v6rt 的 IPv6"
     else mark 通过 '没有绕过 Clash 的 IPv6' '物理网卡上都没有公网 IPv6，且无 IPv6 默认路由'; fi
-    local rp_all rp_def fw_hint=''
-    rp_all=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null)
-    rp_def=$(cat /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null)
-    if [[ $rp_all == 2 || ( $rp_all == 0 && $rp_def != 1 ) ]]; then
-        mark 通过 '反向路径校验兼容 TUN（rp_filter）' "all=${rp_all:-?}，default=${rp_def:-?}（非严格模式）"
-    else
-        mark 失败 '反向路径校验兼容 TUN（rp_filter）' "当前 all=${rp_all:-?}、default=${rp_def:-?}（严格模式 1 会丢弃 TUN 与双出口回包，重新运行脚本或设 net.ipv4.conf.all.rp_filter=2）"
+    if [[ -n $tun_if && $(cat "/proc/sys/net/ipv4/conf/$tun_if/rp_filter" 2>/dev/null) == 1 ]]; then
+        mark 提醒 '反向路径校验' '若遇丢包，请检查 TUN 接口的严格反向路径校验，脚本不修改全局策略'
     fi
-    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        [[ -n $tun_if && $LAST_DNS_A != 198.18.* && $SAFE_ACTIVE -eq 0 ]] && fw_hint='（检测到 firewalld 运行中：若未放行 Mihomo 接口，运行 sudo firewall-cmd --zone=trusted --add-interface=Mihomo --permanent && sudo firewall-cmd --zone=trusted --add-interface=Mihomo）'
-        [[ -n $fw_hint ]] && mark 提醒 'firewalld 检查提示' "$fw_hint"
+    if [[ -f /etc/NetworkManager/dispatcher.d/99-clash-ai-no-ipv6 || -f /etc/sysctl.d/99-clash-ai-rpfilter.conf ]]; then
+        mark 提醒 '旧版系统设置' '发现旧版网络钩子或全局 rp_filter 配置，请按原备份核对'
     fi
     listen=$(ss -H -lun 2>/dev/null | awk '{print $4}' | grep -E ':1053$')
-    if [[ -z $listen ]]; then mark 跳过 'DNS 只监听本机' 'Clash 没在运行'
+    if [[ -z $listen ]]; then mark 失败 'DNS 只监听本机' '未检测到预期监听端口，无法确认'
     elif ! grep -vqE '^127\.0\.0\.1:1053$' <<< "$listen"; then mark 通过 'DNS 只监听本机' '只有 127.0.0.1:1053'
     else mark 失败 'DNS 只监听本机' "$(tr '\n' ' ' <<< "$listen")"; fi
     verify_common_configs_and_env "$mode"
@@ -146,17 +135,12 @@ verify() {
     check_gecko_browser Firefox "$HOME/.mozilla/firefox" "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"
     check_gecko_browser 'Zen Browser' "${XDG_CONFIG_HOME:-$HOME/.config}/zen" "$HOME/.zen" "$HOME/.var/app/app.zen_browser.zen/.zen" "$HOME/.var/app/io.github.zen_browser.zen/.zen"
     say ''
-    say "通过 $VERIFY_OK 项，失败 $VERIFY_BAD 项。失效保护需要手动测：AI 组临时选「拒绝」，claude.ai 应该打不开。" "$( (( VERIFY_BAD )) && echo "$RED" || echo "$GREEN")"
+    say "本地检查通过 $VERIFY_OK 项，失败 $VERIFY_BAD 项。实际拦截、DNS 和出口路径尚未验证。" "$( (( VERIFY_BAD )) && echo "$RED" || echo "$GREEN")"
     (( VERIFY_BAD == 0 ))
 }
 
 NTP_DROPIN=/etc/systemd/timesyncd.conf.d/50-clash-ai.conf
-RPFILTER_CONF=/etc/sysctl.d/99-clash-ai-rpfilter.conf
-NM_IPV6_DISPATCHER=/etc/NetworkManager/dispatcher.d/99-clash-ai-no-ipv6
 NTP_SET=0
-RPFILTER_SET=0
-FIREWALLD_SET=0
-NM_IPV6_HOOK_SET=0
 
 set_timezone() {
     [[ $TIMEZONE == skip ]] && return 0
@@ -189,123 +173,61 @@ set_ntp() {
         say '没找到 systemd-timesyncd 或 chrony，跳过自动对时。' "$YELLOW"
     fi
 }
-set_rpfilter() {
-    if "${SUDO[@]}" mkdir -p /etc/sysctl.d &&
-        printf '# 由 setup-clash-ai.sh 生成：TUN 与双出口需要宽松反向路径校验（rp_filter=2），否则 Fedora 等发行版会丢弃 TUN / 副网卡回包\nnet.ipv4.conf.all.rp_filter = 2\nnet.ipv4.conf.default.rp_filter = 2\n' | "${SUDO[@]}" tee "$RPFILTER_CONF" >/dev/null &&
-        "${SUDO[@]}" sysctl -w net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1; then
-        RPFILTER_SET=1
-        say '已开启宽松反向路径校验（rp_filter = 2，兼容 Fedora 等发行版 TUN 与双出口）'
-    else
-        say '没能设置 rp_filter=2，若开 TUN 后断网请手动运行 sudo sysctl -w net.ipv4.conf.all.rp_filter=2' "$YELLOW"
-    fi
-}
-set_firewalld_tun() {
-    command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null || return 0
-    local changed=0 tun_dev
-    for tun_dev in Mihomo Meta; do
-        if ! "${SUDO[@]}" firewall-cmd --zone=trusted --query-interface="$tun_dev" >/dev/null 2>&1; then
-            "${SUDO[@]}" firewall-cmd --zone=trusted --add-interface="$tun_dev" >/dev/null 2>&1 || true
-            "${SUDO[@]}" firewall-cmd --permanent --zone=trusted --add-interface="$tun_dev" >/dev/null 2>&1 && changed=1
-        fi
-    done
-    if (( changed )); then
-        FIREWALLD_SET=1
-        say '已将 TUN 虚拟网卡（Mihomo / Meta）加入 firewalld trusted 区域'
-    else
-        say 'firewalld 已放行 TUN 虚拟网卡（Mihomo / Meta）'
-    fi
-}
-disable_ipv6_network() {
-    local d n uuid ctype cdev cname method changed=0 left=''
-    if command -v nmcli >/dev/null 2>&1; then
-        while IFS=':' read -r uuid ctype cdev cname; do
-            [[ $ctype == 802-11-wireless || $ctype == 802-3-ethernet ]] || continue
-            method=$(nmcli -g ipv6.method connection show uuid "$uuid" 2>/dev/null)
-            [[ $method == disabled || $method == ignore ]] && continue
-            if "${SUDO[@]}" nmcli connection modify uuid "$uuid" ipv6.method disabled 2>/dev/null || "${SUDO[@]}" nmcli connection modify uuid "$uuid" ipv6.method ignore; then
-                [[ -n $cdev && $cdev != -- ]] && { "${SUDO[@]}" nmcli device reapply "$cdev" >/dev/null 2>&1 || true; }
-                say "已关闭连接档案「${cname//\\:/:}」的 IPv6"
-                changed=1
-            fi
-        done < <(nmcli -t -f UUID,TYPE,DEVICE,NAME connection show 2>/dev/null)
-        for d in /sys/class/net/*; do
-            [[ -e $d/device ]] || continue
-            "${SUDO[@]}" sysctl -qw "net.ipv6.conf.${d##*/}.disable_ipv6=1" >/dev/null 2>&1 || true
-        done
-        if "${SUDO[@]}" mkdir -p "${NM_IPV6_DISPATCHER%/*}" &&
-            cat <<'HOOK' | "${SUDO[@]}" tee "$NM_IPV6_DISPATCHER" >/dev/null &&
-#!/bin/sh
-# 由 setup-clash-ai.sh 生成：新连 Wi-Fi / 热点 / USB 物理网卡时自动关闭其 IPv6（不影响 lo ::1 与容器虚拟网桥）
-iface=$1 action=$2
-[ -n "$iface" ] && [ -e "/sys/class/net/$iface/device" ] || exit 0
-case "$action" in
-    pre-up|up|dhcp4-change|dhcp6-change)
-        sysctl -qw "net.ipv6.conf.$iface.disable_ipv6=1" 2>/dev/null || true
-        if [ -n "${CONNECTION_UUID:-}" ] && command -v nmcli >/dev/null 2>&1; then
-            m=$(nmcli -g ipv6.method connection show uuid "$CONNECTION_UUID" 2>/dev/null)
-            if [ "$m" != "disabled" ] && [ "$m" != "ignore" ]; then
-                nmcli connection modify uuid "$CONNECTION_UUID" ipv6.method disabled >/dev/null 2>&1 || true
-            fi
-        fi
-        ;;
-esac
-exit 0
-HOOK
-            "${SUDO[@]}" chown root:root "$NM_IPV6_DISPATCHER" &&
-            "${SUDO[@]}" chmod 0755 "$NM_IPV6_DISPATCHER"; then
-            command -v restorecon >/dev/null 2>&1 && "${SUDO[@]}" restorecon -F "$NM_IPV6_DISPATCHER" >/dev/null 2>&1 || true
-            NM_IPV6_HOOK_SET=1
-            say '已安装 NetworkManager 物理网卡 IPv6 自动防护钩子（日后连新 Wi-Fi / 热点也会自动关 IPv6，不影响本地 ::1 与容器）'
-        fi
-        (( changed )) || say '所有有线/无线连接档案的 IPv6 均已关闭'
-    else
-        say '没有 NetworkManager（nmcli），仅对当前物理网卡临时关闭 IPv6。' "$YELLOW"
-        for d in /sys/class/net/*; do
-            [[ -e $d/device ]] || continue
-            "${SUDO[@]}" sysctl -qw "net.ipv6.conf.${d##*/}.disable_ipv6=1" >/dev/null 2>&1 || true
-        done
-    fi
-    for d in /sys/class/net/*; do
-        [[ -e $d/device ]] || continue
-        n=${d##*/}
-        if ip -6 -o addr show dev "$n" scope global 2>/dev/null | grep -q .; then
-            left="${left}${left:+、}${n}"
-        fi
-    done
-    if [[ -n $left ]]; then
-        say "注意：$left 上仍有公网 IPv6，请手动关闭它的 IPv6 以防绕过 Clash。" "$YELLOW"
-    fi
-}
-set_dual_exit_network() {
-    local conn def_conn mw mf
+# 只修改当前默认出口或用户选定双出口的活动物理连接。按 UUID 记录原值。
+configure_active_links() {
+    local dev uuid method metric wanted mw
+    local -a devices=() changes=()
     if ! command -v nmcli >/dev/null 2>&1; then
-        say "没有 NetworkManager（nmcli），双出口的网络设置要手动做：关掉「$CLASH_IF」的 IPv6，并让「$DEFAULT_IF」默认路由的跃点数比它小。" "$YELLOW"
-        return 0
+        say '未找到 NetworkManager，跳过连接设置，请检查当前网络 IPv6 和路由优先级。' "$YELLOW"
+        return
     fi
-    conn=$(nmcli -g GENERAL.CONNECTION device show "$CLASH_IF" 2>/dev/null)
-    if [[ -z $conn || $conn == -- ]]; then
-        say "「$CLASH_IF」现在没有连接：连上之后再运行一次脚本，才能改它的 IPv6 和跃点数。" "$YELLOW"
-        return 0
-    fi
-    if { "${SUDO[@]}" nmcli connection modify "$conn" ipv6.method disabled 2>/dev/null || "${SUDO[@]}" nmcli connection modify "$conn" ipv6.method ignore; } &&
-        "${SUDO[@]}" nmcli connection modify "$conn" ipv4.route-metric 600; then
-        "${SUDO[@]}" nmcli device reapply "$CLASH_IF" >/dev/null 2>&1 || say "  改动要等「$CLASH_IF」重新连接后生效" "$YELLOW"
-        say "双出口：Clash 出口的连接「$conn」已关闭 IPv6，默认路由跃点数设为 600"
+    if [[ $DUAL_EXIT == no ]]; then
+        devices=("$(ip -4 route show default | awk 'NR==1 {for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')")
     else
-        say "没改成「$conn」的设置，请在网络设置里手动关掉它的 IPv6" "$YELLOW"
+        devices=("$DEFAULT_IF" "$CLASH_IF")
     fi
-    mw=$(route_metric "$DEFAULT_IF")
-    if [[ -n $mw ]] && (( mw >= 600 )); then
-        def_conn=$(nmcli -g GENERAL.CONNECTION device show "$DEFAULT_IF" 2>/dev/null)
-        if [[ -n $def_conn && $def_conn != -- ]] && "${SUDO[@]}" nmcli connection modify "$def_conn" ipv4.route-metric 100 2>/dev/null; then
-            "${SUDO[@]}" nmcli device reapply "$DEFAULT_IF" >/dev/null 2>&1 || true
-            say "双出口：默认出口的连接「$def_conn」（$DEFAULT_IF）原跃点数为 $mw，已调低为 100"
+    for dev in "${devices[@]}"; do
+        if [[ -z $dev || ! -e /sys/class/net/$dev/device ]]; then
+            say '未找到活动物理出口，跳过网络设置，请检查 IPv6。' "$YELLOW"
+            continue
         fi
-    fi
-    mw=$(route_metric "$DEFAULT_IF"); mf=$(route_metric "$CLASH_IF")
-    if [[ -n $mw && -n $mf ]] && (( mw >= mf )); then
-        say "注意：「$DEFAULT_IF」默认路由的跃点数（$mw）不比「$CLASH_IF」（$mf）小，TUN 关时可能走「$CLASH_IF」。" "$YELLOW"
-    fi
+        uuid=$(nmcli -g GENERAL.CON-UUID device show "$dev" 2>/dev/null)
+        if [[ ! $uuid =~ ^[a-fA-F0-9-]{36}$ ]]; then
+            say "$dev 没有可确定的活动连接，跳过修改。" "$YELLOW"
+            continue
+        fi
+        method=$(nmcli -g ipv6.method connection show uuid "$uuid" 2>/dev/null)
+        metric=$(nmcli -g ipv4.route-metric connection show uuid "$uuid" 2>/dev/null)
+        if [[ -z $method || ! $metric =~ ^-?[0-9]+$ ]]; then
+            say "$dev 无法备份完整原值，跳过修改。" "$YELLOW"
+            continue
+        fi
+        wanted=$metric
+        if [[ $DUAL_EXIT != no ]]; then
+            mw=$(route_metric "$dev")
+            if [[ $dev == "$CLASH_IF" ]]; then wanted=600
+            elif [[ -n $mw ]] && (( mw >= 600 )); then wanted=100; fi
+        fi
+        changes=()
+        [[ $method == disabled ]] || changes+=(ipv6.method disabled)
+        [[ $metric == "$wanted" ]] || changes+=(ipv4.route-metric "$wanted")
+        (( ${#changes[@]} )) || continue
+        printf 'device=%s uuid=%s ipv6.method=%s ipv4.route-metric=%s\n' "$dev" "$uuid" "$method" "$metric" >> "$BACKUP_DIR/system-state.txt" ||
+            die '不能备份活动连接，停止修改网络。'
+        if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") != "$uuid" ]] ||
+           ! "${SUDO[@]}" nmcli connection modify uuid "$uuid" "${changes[@]}" ||
+           [[ $(nmcli -g ipv6.method connection show uuid "$uuid") != disabled ||
+              $(nmcli -g ipv4.route-metric connection show uuid "$uuid") != "$wanted" ]]; then
+            say "$dev 活动连接改变或写入无法确认，请核对备份。" "$YELLOW"
+            continue
+        fi
+        if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") == "$uuid" ]] &&
+           "${SUDO[@]}" nmcli device reapply "$dev" >/dev/null 2>&1; then
+            say "$dev 当前连接已更新，IPv6 设为 disabled，IPv4 跃点数 $wanted。"
+        else
+            say "$dev 连接档案已更新，重新连接后再验证。" "$YELLOW"
+        fi
+    done
 }
 
 main() {
@@ -349,6 +271,7 @@ main() {
             [[ -n $CLASH_IF ]] || { ask_index "哪块网卡做「Clash 出口」（$clash_role）？" "${#nics[@]}" "$def_wifi"; CLASH_IF=${nics[REPLY_VAL]}; }
         fi
         [[ -e /sys/class/net/$DEFAULT_IF && -e /sys/class/net/$CLASH_IF ]] || die "找不到网卡「$DEFAULT_IF」或「$CLASH_IF」。"
+        [[ $DEFAULT_IF =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $CLASH_IF =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die '网卡名称包含无效字符。'
         [[ $DEFAULT_IF != "$CLASH_IF" ]] || die '默认出口和 Clash 出口不能是同一块网卡。'
         if [[ $DUAL_EXIT == all ]]; then lan_if=$CLASH_IF; else lan_if=$DEFAULT_IF; fi
         if [[ -z $LAN_DNS ]]; then
@@ -376,10 +299,10 @@ main() {
         say "  链式代理：${CHAIN_NAMES_PLAIN}（经「链式前置」中转；独立 Claude 锁死组：$( (( ENABLE_CLAUDE_GROUP )) && echo 开启 || echo '关闭，并入 AI 组' )）"
     fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
-    else say '  系统设置：设时区与对时、rp_filter=2、放行 firewalld TUN 接口，关闭所有有线/无线连接的 IPv6 并安装新网络自动防护钩子'; fi
+    else say '  系统设置：设时区与对时，仅关闭当前默认出口或选中双出口活动档案的 IPv6，双出口调整跃点数'; fi
     if (( ! DRY_RUN && ! YES )); then
         say '  执行时需要先退出 Clash Verge；退出期间 TUN 会断开，所有流量（包括 AI）都会直连。' "$YELLOW"
-        ask_choice '确认开始？y / n' y yes no
+        ask_choice '确认开始？y / n' n yes no
         [[ $REPLY_VAL == yes ]] || { say '已取消，什么都没改。'; exit 0; }
     fi
 
@@ -389,14 +312,14 @@ main() {
     SUDO=()
     if (( ! SKIP_SYSTEM && EUID != 0 )); then
         command -v sudo >/dev/null 2>&1 || die '改时区、对时和网络设置需要 sudo；只想改 Clash 就加 --skip-system。什么都没改。'
-        say '改时区、对时、rp_filter、防火墙与关闭物理网卡 IPv6（或双出口网络设置）需要 root 权限，下面可能要你输入密码。'
+        say '改时区、对时与活动连接设置需要 root 权限，下面可能要你输入密码。'
         sudo -v || die '没拿到 sudo 权限，什么都没改。只想改 Clash 就加 --skip-system。'
         SUDO=(sudo)
     fi
 
-    download_missing_rulesets
     wait_or_quit_clash
     create_backup_dir
+    download_missing_rulesets
     {
         echo "# 时区"; current_timezone
         echo "# rp_filter"; grep -H . /proc/sys/net/ipv4/conf/{all,default}/rp_filter 2>/dev/null
@@ -404,11 +327,6 @@ main() {
         echo "# 路由"; ip route show 2>/dev/null; ip -6 route show 2>/dev/null
         if command -v nmcli >/dev/null 2>&1; then
             echo "# NetworkManager 正在用的连接"; nmcli -t -f NAME,DEVICE,TYPE connection show --active 2>/dev/null
-            for d in /sys/class/net/*; do
-                [[ -e $d/device ]] || continue
-                k=$(nmcli -g GENERAL.CONNECTION device show "${d##*/}" 2>/dev/null)
-                [[ -n $k && $k != -- ]] && nmcli -g ipv6.method,ipv4.route-metric connection show "$k" 2>/dev/null | sed "s/^/$k (${d##*/}): /"
-            done
         fi
     } > "$BACKUP_DIR/system-state.txt" 2>&1
     say "已备份到 $BACKUP_DIR" "$GREEN"
@@ -418,14 +336,12 @@ main() {
     else
         set_timezone
         set_ntp
-        set_rpfilter
-        set_firewalld_tun
-        disable_ipv6_network
-        if [[ $DUAL_EXIT != no ]]; then set_dual_exit_network; fi
+        configure_active_links
     fi
 
     load_lines "$VERGE_DIR/config.yaml"
     set_top_key mode rule
+    set_top_key allow-lan false
     set_top_key ipv6 false
     set_tun_key device Mihomo
     set_tun_key stack mixed
@@ -439,12 +355,9 @@ main() {
 
     ip -o -4 addr show 2>/dev/null | grep -q ' 198\.18\.0\.1/' && tun_on=1
     print_finish_steps "$tun_on"
-    say '  浏览器也要关掉 HTTP/3（chrome://flags/#enable-quic → Disabled）和安全 DNS，不然会出现切任何节点都卡或绕过分流。' "$YELLOW"
-    say "  恢复原样：退出 Clash Verge，把 $BACKUP_DIR 里的文件拷回 $VERGE_DIR（原来的时区、rp_filter、IPv6 和网络状态记在同目录的 system-state.txt 里；恢复 IPv6 用 nmcli connection modify '连接名' ipv6.method auto）。"
+    say '  请按需核实浏览器 DNS 和 WebRTC 的出口。遇到 UDP 443 受限导致的延迟时，可测试关闭 HTTP/3。' "$YELLOW"
+    say "  恢复原样：退出 Clash Verge，把 $BACKUP_DIR 里的文件拷回 $VERGE_DIR（原来的时区、rp_filter、IPv6 和网络状态记在同目录的 system-state.txt 里；按 UUID 用 nmcli connection modify uuid 连接UUID 恢复记录的原值）。"
     (( NTP_SET )) && say "  对时设置在 $NTP_DROPIN，删掉它再运行 sudo systemctl restart systemd-timesyncd 就恢复。"
-    (( RPFILTER_SET )) && say "  rp_filter 设置在 $RPFILTER_CONF，删掉它再运行 sudo sysctl --system 就恢复默认。"
-    (( NM_IPV6_HOOK_SET )) && say "  新网络自动关 IPv6 钩子在 $NM_IPV6_DISPATCHER，删掉它并用 sudo sysctl -w net.ipv6.conf.网卡名.disable_ipv6=0 即可恢复。"
-    (( FIREWALLD_SET )) && say '  firewalld 放行规则恢复：sudo firewall-cmd --permanent --zone=trusted --remove-interface=Mihomo --remove-interface=Meta && sudo firewall-cmd --reload'
     return 0
 }
 
