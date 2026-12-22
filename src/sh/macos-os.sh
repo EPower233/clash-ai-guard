@@ -335,7 +335,7 @@ main() {
         say "  异地组网兼容：$(join_by '；' "${mesh_parts[@]}")"
     fi
     if [[ $IPV6_MODE == guard ]]; then
-        say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT）'
+        say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，RFC 5180 Fake-IPv6 2001:2::/64 + 兜底 ::/0 REJECT）'
     fi
     if [[ $SAFE_DIRECT_SCOPE == claude-only ]]; then
         say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'

@@ -372,6 +372,8 @@ replace_tok() {
 
 # Mihomo 的本地 IPC 无需密钥。只读受信任属主的 Unix socket，不回退到 TCP。
 api() {
+    local method=GET path=$1
+    if (( $# >= 2 )); then method=$1; path=$2; fi
     local sock cfg_sock
     local -a socks=()
     if [[ -z $CLASH_DIR ]]; then
@@ -385,7 +387,11 @@ api() {
     for sock in "${socks[@]}"; do
         [[ -S $sock && ! -L $sock ]] || continue
         perl -e 'my @s = lstat $ARGV[0]; exit !(@s && -S _ && ($s[4] == 0 || $s[4] == $<))' "$sock" || continue
-        curl -q --noproxy '*' -sf -m 3 --unix-socket "$sock" "http://localhost$1" 2>/dev/null && return 0
+        if [[ $method == GET ]]; then
+            curl -q --noproxy '*' -sf -m 3 --unix-socket "$sock" "http://localhost$path" 2>/dev/null && return 0
+        else
+            curl -q --noproxy '*' -sf -m 3 -X "$method" --unix-socket "$sock" "http://localhost$path" >/dev/null 2>&1 && return 0
+        fi
     done
     return 1
 }
@@ -879,18 +885,18 @@ verify_local_state() {
         local prof_dns_v6 prof_fip6 merged_file=$VERGE_DIR/clash-verge.yaml merged_dns_v6='' merged_fip6=''
         prof_dns_v6=$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  ipv6:/ { sub(/^  ipv6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$profile" 2>/dev/null)
         prof_fip6=$(unquote "$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  fake-ip-range6:/ { sub(/^  fake-ip-range6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$profile" 2>/dev/null)")
-        if grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$profile" && [[ $prof_dns_v6 == true && $prof_fip6 == 'fc00::/18' ]] &&
+        if grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$profile" && [[ $prof_dns_v6 == true && ( $prof_fip6 == '2001:2::/64' || $prof_fip6 == '2001:2::0/64' ) ]] &&
            (( IPV6_GUARD_PROFILE )) && grep -qx '  - IP-CIDR6,::/0,REJECT,no-resolve' "$profile"; then
-            mark 通过 '当前配置 IPv6 守卫规则' 'ipv6: true、dns.ipv6: true、fake-ip-range6: fc00::/18、IP-CIDR6,::/0,REJECT,no-resolve'
+            mark 通过 '当前配置 IPv6 守卫规则' 'ipv6: true、dns.ipv6: true、fake-ip-range6: 2001:2::/64、IP-CIDR6,::/0,REJECT,no-resolve'
         else
-            mark 失败 '当前配置 IPv6 守卫规则' '缺少 ipv6: true、dns.ipv6: true、fake-ip-range6: fc00::/18 或 IP-CIDR6,::/0,REJECT,no-resolve，请加 --ipv6-mode guard 完整重跑'
+            mark 失败 '当前配置 IPv6 守卫规则' '缺少 ipv6: true、dns.ipv6: true、fake-ip-range6: 2001:2::/64 或 IP-CIDR6,::/0,REJECT,no-resolve，请加 --ipv6-mode guard 完整重跑'
         fi
         if [[ -f $merged_file ]]; then
             merged_dns_v6=$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  ipv6:/ { sub(/^  ipv6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$merged_file" 2>/dev/null)
             merged_fip6=$(unquote "$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  fake-ip-range6:/ { sub(/^  fake-ip-range6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$merged_file" 2>/dev/null)")
-            if grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$merged_file" && [[ $merged_dns_v6 == true && $merged_fip6 == 'fc00::/18' ]] &&
+            if grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$merged_file" && [[ $merged_dns_v6 == true && ( $merged_fip6 == '2001:2::/64' || $merged_fip6 == '2001:2::0/64' ) ]] &&
                grep -Eq '^[[:space:]]*-[[:space:]]*IP-CIDR6,::/0,REJECT,no-resolve([[:space:]]|$)' "$merged_file"; then
-                mark 通过 '合并文件 IPv6 守卫设置' 'clash-verge.yaml 已启用 ipv6: true、fake-ip-range6: fc00::/18 与 ::/0 REJECT'
+                mark 通过 '合并文件 IPv6 守卫设置' 'clash-verge.yaml 已启用 ipv6: true、fake-ip-range6: 2001:2::/64 与 ::/0 REJECT'
             else
                 mark 失败 '合并文件 IPv6 守卫设置' 'clash-verge.yaml 的 ipv6、fake-ip-range6 或 ::/0 REJECT 规则不符，请检查覆写并重载配置'
             fi
@@ -1194,8 +1200,8 @@ build_and_validate_profiles() {
     if [[ $IPV6_MODE == guard ]]; then
         ipv6_enabled='true'
         dns_ipv6='true'
-        dns_fake_ip_range6=$'\n  fake-ip-range6: fc00::/18'
-        ipv6_guard_rules=$'  # setup-clash-ai: ipv6-guard-begin\n  # IPv6 防泄露守卫（ipv6-mode=guard）：保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0 后放行回环、链路本地与 ULA（fd00::/8，避开 fc00::/18 Fake-IPv6 池），其余直连公网/NAT64 IPv6 一律 REJECT\n  - IP-CIDR6,::1/128,DIRECT,no-resolve\n  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n  - IP-CIDR6,fd00::/8,DIRECT,no-resolve\n  - IP-CIDR6,ff00::/8,DIRECT,no-resolve\n  - IP-CIDR6,::/0,REJECT,no-resolve\n  # setup-clash-ai: ipv6-guard-end\n'
+        dns_fake_ip_range6=$'\n  fake-ip-range6: 2001:2::/64'
+        ipv6_guard_rules=$'  # setup-clash-ai: ipv6-guard-begin\n  # IPv6 防泄露守卫（ipv6-mode=guard）：保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0 后放行回环、链路本地与 ULA（fd00::/8），其余未白名单直连公网/NAT64 IPv6 一律 REJECT\n  - IP-CIDR6,::1/128,DIRECT,no-resolve\n  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n  - IP-CIDR6,fd00::/8,DIRECT,no-resolve\n  - IP-CIDR6,ff00::/8,DIRECT,no-resolve\n  - IP-CIDR6,::/0,REJECT,no-resolve\n  # setup-clash-ai: ipv6-guard-end\n'
     fi
 
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
@@ -1495,7 +1501,13 @@ write_verge_and_profiles() {
         reopen_clash
         if clash_running; then
             say '  等 Clash Verge 加载组合配置…'
-            for (( i = 0; i < 30; i++ )); do [[ -n $(group_now AI) ]] && break; sleep 1; done
+            local loaded=0
+            for (( i = 0; i < 30; i++ )); do [[ -n $(group_now AI) ]] && { loaded=1; break; }; sleep 1; done
+            if (( loaded )) && [[ $IPV6_MODE == guard && -z $CLASH_DIR ]]; then
+                if api POST '/cache/fakeip/flush'; then
+                    say '  已清空 Mihomo Fake-IP 缓存（避免旧网段残留）。'
+                fi
+            fi
         fi
     fi
 }

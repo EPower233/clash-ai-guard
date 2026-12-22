@@ -17,7 +17,7 @@
     -ClaudeGroup   auto|on|off：配了链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启，Claude 全系仅走该落地 IP）
     -IntranetDomains 企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 -LanDns）
     -MeshVpn       异地组网兼容（easytier / tailscale / zerotier，逗号隔开或 all）；可配合 -MeshCidrs 网段 与 -MeshDomains 自建中继域名
-    -Ipv6Mode      off|guard：IPv6 策略：off（默认，关闭物理网卡 IPv6）或 guard（保留物理网卡 IPv6 供异地组网 P2P 等直连，TUN 接管 ::/0 并启用 ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT 防泄露）
+    -Ipv6Mode      off|guard：IPv6 策略：off（默认，关闭物理网卡 IPv6）或 guard（保留物理网卡 IPv6 供异地组网 P2P 等直连，TUN 接管 ::/0 并启用 RFC 5180 Fake-IPv6 2001:2::/64 + 兜底 ::/0 REJECT 防泄露）
     -SafeDirectScope all|claude-only：「安全直连」拒绝范围：all（默认，拒 Google + 全系 AI + Claude）或 claude-only（仅拒 Claude/Anthropic/Persona，适合校园网学术直连）
     -ExportMobile  导出手机端配置到指定目录（生成 ClashMi-Mobile.yaml、Shadowrocket-AI.conf，有链式节点时附带 Shadowrocket-ChainNodes.txt）
     -GameAccel     兼容雷神 / UU 等内核驱动网游加速器：将 TUN strict-route 设为 false（消除 WFP 抢流导致的 Permission denied: getsockopt），并启用「游戏防串流」策略组防漏钩掉进共享机场节点被封号
@@ -226,7 +226,7 @@ function Invoke-MihomoPipeGet([string]$pipeName, [string]$path) {
     return $null
 }
 
-function Get-MihomoGroupNow([string]$group) {
+function Get-MihomoPipeName {
     $cfgFile = Join-Path $VergeDir 'config.yaml'
     if (-not (Test-Path -LiteralPath $cfgFile)) { return '' }
     $cfgText = Read-Text $cfgFile
@@ -239,9 +239,31 @@ function Get-MihomoGroupNow([string]$group) {
             Where-Object { $_ -match '^verge-mihomo[\w.-]+$' -and $_.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase) })
     } catch { return '' }
     # 拒绝多个模糊匹配，绝不向其他实例或 TCP 控制器传送密钥。
-    if ($pipes -contains $rawPipe) { $pipe = $rawPipe }
-    elseif ($pipes.Count -eq 1) { $pipe = $pipes[0] }
-    else { return '' }
+    if ($pipes -contains $rawPipe) { return $rawPipe }
+    if ($pipes.Count -eq 1) { return $pipes[0] }
+    return ''
+}
+
+function Invoke-MihomoPipePost([string]$pipeName, [string]$path) {
+    $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $client.Connect(800)
+        $req = [System.Text.Encoding]::ASCII.GetBytes("POST $path HTTP/1.0`r`nHost: localhost`r`nContent-Length: 0`r`n`r`n")
+        $client.Write($req, 0, $req.Length)
+        $client.Flush()
+        $sr = New-Object System.IO.StreamReader($client, [System.Text.Encoding]::UTF8)
+        $read = $sr.ReadToEndAsync()
+        if (-not $read.Wait(1500)) { return $false }
+        return ($read.Result -match '^HTTP/1\.[01] 2\d\d\b')
+    } catch {} finally {
+        $client.Dispose()
+    }
+    return $false
+}
+
+function Get-MihomoGroupNow([string]$group) {
+    $pipe = Get-MihomoPipeName
+    if (-not $pipe) { return '' }
     $body = Invoke-MihomoPipeGet $pipe ('/proxies/' + [uri]::EscapeDataString($group))
     if ($body) {
         try { return [string](($body | ConvertFrom-Json).now) } catch {}
@@ -1668,10 +1690,10 @@ function Invoke-Verify {
         $profDnsBlock = [regex]::Match($curText, '(?ms)^dns:[ \t]*\r?\n(.*?)(?=^[^ \t#\r\n-]|\z)').Groups[1].Value
         $mergedDnsBlock = [regex]::Match($mergedText, '(?ms)^dns:[ \t]*\r?\n(.*?)(?=^[^ \t#\r\n-]|\z)').Groups[1].Value
         if ($profDnsBlock -match '(?m)^  ipv6:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$' -and $mergedDnsBlock -match '(?m)^  ipv6:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$' -and
-            $profDnsBlock -match '(?m)^  fake-ip-range6:[ \t]*[''"]?fc00::/18[''"]?[ \t]*(?:#[^\r\n]*)?\r?$' -and $mergedDnsBlock -match '(?m)^  fake-ip-range6:[ \t]*[''"]?fc00::/18[''"]?[ \t]*(?:#[^\r\n]*)?\r?$') {
-            Mark '通过' 'IPv6 守卫 DNS 设置' 'dns.ipv6 = true，fake-ip-range6 = fc00::/18（ULA 优先走 IPv4 Fake-IP 且避免 Windows DNS 超时）'
+            $profDnsBlock -match '(?m)^  fake-ip-range6:[ \t]*[''"]?2001:2::(?:0)?/64[''"]?[ \t]*(?:#[^\r\n]*)?\r?$' -and $mergedDnsBlock -match '(?m)^  fake-ip-range6:[ \t]*[''"]?2001:2::(?:0)?/64[''"]?[ \t]*(?:#[^\r\n]*)?\r?$') {
+            Mark '通过' 'IPv6 守卫 DNS 设置' 'dns.ipv6 = true，fake-ip-range6 = 2001:2::/64（RFC 5180 公网测试段，避免浏览器 LNA/PNA 拦图与 Windows DNS 超时）'
         } else {
-            Mark '失败' 'IPv6 守卫 DNS 设置' '未确认 dns.ipv6: true 与 fake-ip-range6: fc00::/18，请检查覆写或加 -Ipv6Mode guard 完整重跑'
+            Mark '失败' 'IPv6 守卫 DNS 设置' '未确认 dns.ipv6: true 与 fake-ip-range6: 2001:2::/64，请检查覆写或加 -Ipv6Mode guard 完整重跑'
         }
         if ($ipv6GuardProfile -and ($actual -contains 'IP-CIDR6,::/0,REJECT,no-resolve') -and ($mergedRules -contains 'IP-CIDR6,::/0,REJECT,no-resolve')) {
             Mark '通过' 'IPv6 守卫规则' '已启用 IP-CIDR6,::/0,REJECT,no-resolve 兜底拦截'
@@ -2743,7 +2765,7 @@ try {
         Say ("  异地组网兼容：{0}" -f ($meshParts -join '；'))
     }
     if ($Ipv6Mode -eq 'guard') {
-        Say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT）'
+        Say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，RFC 5180 Fake-IPv6 2001:2::/64 + 兜底 ::/0 REJECT）'
     }
     if ($SafeDirectScope -eq 'claude-only') {
         Say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
@@ -2840,11 +2862,11 @@ try {
     $combMesh = Build-MeshBlocks $meshVpnList $meshCidrList $meshDomainList $directTarget $directDns
     $ipv6Enabled = if ($Ipv6Mode -eq 'guard') { 'true' } else { 'false' }
     $dnsIpv6 = if ($Ipv6Mode -eq 'guard') { 'true' } else { 'false' }
-    $dnsFakeIpRange6 = if ($Ipv6Mode -eq 'guard') { "`n  fake-ip-range6: fc00::/18" } else { '' }
+    $dnsFakeIpRange6 = if ($Ipv6Mode -eq 'guard') { "`n  fake-ip-range6: 2001:2::/64" } else { '' }
     $ipv6GuardRules = if ($Ipv6Mode -eq 'guard') {
         @(
             '  # setup-clash-ai: ipv6-guard-begin'
-            '  # IPv6 防泄露守卫（ipv6-mode=guard）：保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0 后放行回环、链路本地与 ULA（fd00::/8，避开 fc00::/18 Fake-IPv6 池），其余直连公网/NAT64 IPv6 一律 REJECT'
+            '  # IPv6 防泄露守卫（ipv6-mode=guard）：保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0 后放行回环、链路本地与 ULA（fd00::/8），其余未白名单直连公网/NAT64 IPv6 一律 REJECT'
             '  - IP-CIDR6,::1/128,DIRECT,no-resolve'
             '  - IP-CIDR6,fe80::/10,DIRECT,no-resolve'
             '  - IP-CIDR6,fd00::/8,DIRECT,no-resolve'
@@ -3135,9 +3157,17 @@ try {
         Invoke-ReopenClash
         if (Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue) {
             Say '  等 Clash Verge 加载组合配置…'
+            $loaded = $false
             for ($w = 0; $w -lt 30; $w++) {
-                if (Get-MihomoGroupNow 'AI') { break }
+                if (Get-MihomoGroupNow 'AI') { $loaded = $true; break }
                 Start-Sleep -Seconds 1
+            }
+            if ($loaded -and $Ipv6Mode -eq 'guard' -and -not $ClashDir) {
+                $pipe = Get-MihomoPipeName
+                if ($pipe -and (Invoke-MihomoPipePost $pipe '/cache/fakeip/flush')) {
+                    try { & ipconfig /flushdns | Out-Null } catch {}
+                    Say '  已清空 Mihomo Fake-IP 缓存与系统 DNS 缓存（避免旧网段残留）。'
+                }
             }
         }
     }

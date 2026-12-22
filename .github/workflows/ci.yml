@@ -203,7 +203,7 @@ jobs:
           "${install[@]}" --adblock off --safe-direct-scope claude-only
           "${check[@]}" --safe-direct-scope claude-only
 
-          # IPv6 Guard mode paired with EasyTier: desktop TUN captures ::/0 with ULA fake-ip-range6 (fc00::/18) and fail-closed IPv6 guard rules; mobile export stays ipv6=false without desktop guard rules.
+          # IPv6 Guard mode paired with EasyTier: desktop TUN captures ::/0 with RFC 5180 fake-ip-range6 (2001:2::/64) and fail-closed IPv6 guard rules; mobile export stays ipv6=false without desktop guard rules.
           "${install[@]}" --adblock off --mesh-vpn easytier --ipv6-mode guard --export-mobile "$SANDBOX/ipv6-guard-export"
           "${check[@]}" --mesh-vpn easytier --ipv6-mode guard --export "$SANDBOX/ipv6-guard-export"
           grep -Eq '^ipv6:[[:space:]]*true$' "$SANDBOX/config.yaml"

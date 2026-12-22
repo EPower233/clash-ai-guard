@@ -149,7 +149,7 @@ def check_profile(
         "IP-CIDR6,::/0,REJECT,no-resolve",
     )
     if expected_ipv6:
-        assert profile["dns"].get("fake-ip-range6") == "fc00::/18", (path, profile["dns"].get("fake-ip-range6"))
+        assert profile["dns"].get("fake-ip-range6") == "2001:2::/64", (path, profile["dns"].get("fake-ip-range6"))
         rules = profile["rules"]
         indices = [rules.index(r) for r in ipv6_guard_rules]
         assert indices == sorted(indices), (path, indices)

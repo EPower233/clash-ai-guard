@@ -1,4 +1,4 @@
-﻿// .NET Framework 4.5+, csc /target:winexe /r:System.Management.dll /r:System.Web.Extensions.dll
+// .NET Framework 4.5+, csc /target:winexe /r:System.Management.dll /r:System.Web.Extensions.dll
 // Exit status only. Do not log adapter identifiers, configuration or controller responses.
 using System;
 using System.Collections.Generic;
