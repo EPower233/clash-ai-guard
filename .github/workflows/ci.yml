@@ -70,6 +70,8 @@ jobs:
           Write-Host "PowerShell AST check passed (0 parse errors)."
 
       - name: Install Mihomo & run dry-run + kernel validation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           SANDBOX=$(mktemp -d)
@@ -101,7 +103,11 @@ jobs:
           done
 
           # Upstream replaces the same release. Check GitHub's asset digests before loading any data.
-          fetch https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/tags/latest "$SANDBOX/release.json"
+          curl -fsSL --proto '=https' --retry 3 --max-time 120 \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/tags/latest \
+            -o "$SANDBOX/release.json"
           for gf in country.mmdb geoip.metadb geosite.dat GeoLite2-ASN.mmdb; do
             digest=$(jq -er --arg name "$gf" '.assets[] | select(.name == $name) | .digest' "$SANDBOX/release.json")
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
