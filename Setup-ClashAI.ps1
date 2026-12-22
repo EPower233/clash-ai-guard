@@ -17,6 +17,7 @@
     -ClaudeGroup   auto|on|off：配了链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启，Claude 全系仅走该落地 IP）
     -IntranetDomains 企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 -LanDns）
     -MeshVpn       异地组网兼容（easytier / tailscale / zerotier，逗号隔开或 all）；可配合 -MeshCidrs 网段 与 -MeshDomains 自建中继域名
+    -Ipv6Mode      off|guard：IPv6 策略：off（默认，关闭物理网卡 IPv6）或 guard（保留物理网卡 IPv6 供异地组网 P2P 等直连，TUN 接管 ::/0 并启用 ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT 防泄露）
     -SafeDirectScope all|claude-only：「安全直连」拒绝范围：all（默认，拒 Google + 全系 AI + Claude）或 claude-only（仅拒 Claude/Anthropic/Persona，适合校园网学术直连）
     -ExportMobile  导出手机端配置到指定目录（生成 ClashMi-Mobile.yaml、Shadowrocket-AI.conf，有链式节点时附带 Shadowrocket-ChainNodes.txt）
     -GameAccel     兼容雷神 / UU 等内核驱动网游加速器：将 TUN strict-route 设为 false（消除 WFP 抢流导致的 Permission denied: getsockopt），并启用「游戏防串流」策略组防漏钩掉进共享机场节点被封号
@@ -49,6 +50,7 @@ param(
     [string]$MeshVpn,                                            # 异地组网预设：easytier / tailscale / zerotier（逗号隔开或 all）
     [string]$MeshCidrs,                                          # 异地组网自定义虚拟网段（IPv4 CIDR，掩码 /8 到 /32，多个用逗号隔开）
     [string]$MeshDomains,                                        # 异地组网自定义中继/打洞域名（多个用逗号隔开）
+    [ValidateSet('off', 'guard')][string]$Ipv6Mode = 'off',      # IPv6 策略：off（默认关闭物理网卡 IPv6）或 guard（保留物理网卡 IPv6 + TUN ::/0 守卫拦截）
     [ValidateSet('all', 'claude-only')][string]$SafeDirectScope = 'all', # 安全直连拒绝范围：all（默认）或 claude-only（仅拒绝 Claude）
     [string]$ChainNodes,                                         # 链式代理落地节点：分享链接、文件路径或 keep
     [ValidateSet('auto', 'on', 'off')][string]$ClaudeGroup = 'auto', # 是否为链式落地节点单独建立 Claude 锁死组
@@ -195,7 +197,7 @@ function Invoke-ReopenClash {
     $exe = if ($script:ClashExe) { $script:ClashExe } else { Find-ClashExe }
     if ($exe -and (Test-Path -LiteralPath $exe)) {
         try {
-            Start-Process -FilePath $exe -WorkingDirectory (Split-Path -LiteralPath $exe -Parent) | Out-Null
+            Start-Process -FilePath $exe -WorkingDirectory ([IO.Path]::GetDirectoryName($exe)) | Out-Null
             Say '已重新打开 Clash Verge。' 'Green'
             return
         } catch {}
@@ -1199,7 +1201,7 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     if ($sections.ContainsKey('rules')) {
         $skipBlock = ''
         foreach ($l in $sections['rules']) {
-            if ($l -match '^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b') { $skipBlock = $Matches[1]; continue }
+            if ($l -match '^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b') { $skipBlock = $Matches[1]; continue }
             if ($skipBlock) { if ($l -match "^\s*#\s*setup-clash-ai:\s*$skipBlock-end\b") { $skipBlock = '' }; continue }
             if ($l -match '^\s*-\s*PROCESS-NAME,') { continue }
             if ($l -match ',(Minecraft兜底|游戏防串流)(\s|,|$)') { continue }
@@ -1215,10 +1217,12 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     if ($sections.ContainsKey('dns')) {
         $skipBlock = ''
         foreach ($l in $sections['dns']) {
-            if ($l -match '^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b') { $skipBlock = $Matches[1]; continue }
+            if ($l -match '^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b') { $skipBlock = $Matches[1]; continue }
             if ($skipBlock) { if ($l -match "^\s*#\s*setup-clash-ai:\s*$skipBlock-end\b") { $skipBlock = '' }; continue }
             if ($l -match '^\s*listen:\s*') { continue }
+            if ($l -match '^\s*fake-ip-range6:\s*') { continue }
             $dl = $l.Replace('#直连-备用', '').Replace('#直连', '')
+            if ($dl -match '^\s*ipv6:\s*(?:true|false)\s*(?:#.*)?$') { $dl = '  ipv6: false' }
             if ($migrateDns -and $dl -match '^\s*# DNS 规则表第 4 条：') { continue }
             if ($dl -match '^(\s*[''"]?(?:rule-set:loyal-private|geosite:private)[''"]?:)\s*(.*)$') {
                 $key = $Matches[1]
@@ -1233,7 +1237,7 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
     if ($sections.ContainsKey('sniffer')) {
         $skipBlock = ''
         foreach ($l in $sections['sniffer']) {
-            if ($l -match '^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b') { $skipBlock = $Matches[1]; continue }
+            if ($l -match '^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b') { $skipBlock = $Matches[1]; continue }
             if ($skipBlock) { if ($l -match "^\s*#\s*setup-clash-ai:\s*$skipBlock-end\b") { $skipBlock = '' }; continue }
             $cleanSniffer.Add($l)
         }
@@ -1535,11 +1539,15 @@ function Invoke-Verify {
     $mergedFile = Join-Path $VergeDir 'clash-verge.yaml'
     $cfgText = if (Test-Path -LiteralPath $cfgFile) { Read-Text $cfgFile } else { '' }
     $mergedText = if (Test-Path -LiteralPath $mergedFile) { Read-Text $mergedFile } else { '' }
-    $gameAccelCfg = (Test-Path (Join-Path $VergeDir 'profiles\Merge.yaml')) -and ((Read-Text (Join-Path $VergeDir 'profiles\Merge.yaml')) -match '(?m)^# setup-clash-ai game-accel:[ \t]*true\b')
+    $mergeFile = Join-Path $VergeDir 'profiles\Merge.yaml'
+    $mergeText = if (Test-Path -LiteralPath $mergeFile) { Read-Text $mergeFile } else { '' }
+    $gameAccelCfg = $mergeText -match '(?m)^# setup-clash-ai game-accel:[ \t]*true\b'
+    $ipv6GuardMerge = $mergeText -match '(?m)^# setup-clash-ai ipv6-mode:[ \t]*guard\b'
+    $strictRouteOk = $true
     $tunSection = ''
     foreach ($file in 'config.yaml', 'clash-verge.yaml') {
         $yaml = if ($file -eq 'config.yaml') { $cfgText } else { $mergedText }
-        if (-not $yaml) { $tunSection = ''; Mark '失败' $file '文件缺失或为空，无法核对配置'; continue }
+        if (-not $yaml) { $tunSection = ''; $strictRouteOk = $false; Mark '失败' $file '文件缺失或为空，无法核对配置'; continue }
         foreach ($key in 'mode', 'allow-lan') {
             $want = if ($key -eq 'mode') { 'rule' } else { 'false' }
             $values = [regex]::Matches($yaml, "(?m)^$($key):[ \t]*([^\r\n]*)")
@@ -1552,8 +1560,12 @@ function Invoke-Verify {
         if ($strict.Count -eq 1 -and $strict[0].Groups[1].Value -eq 'true') {
             Mark '通过' "$file strict-route" 'true'
         } elseif ($gameAccelCfg -and $strict.Count -eq 1) {
+            $strictRouteOk = $false
             Mark '提醒' "$file strict-route" '游戏兼容模式已关闭严格路由，多网卡 DNS 防漏能力降低'
-        } else { Mark '失败' "$file strict-route" '日常配置未能确认严格路由为 true，多网卡 DNS 可能绕过 TUN' }
+        } else {
+            $strictRouteOk = $false
+            Mark '失败' "$file strict-route" '日常配置未能确认严格路由为 true，多网卡 DNS 可能绕过 TUN'
+        }
     }
     if ($mergedText -match '(?m)^mixed-port:[ \t]*(\d{1,5})[ \t]*(?:#[^\r\n]*)?\r?$' -and [int]$Matches[1] -ge 1 -and [int]$Matches[1] -le 65535) {
         $port = [int]$Matches[1]
@@ -1576,7 +1588,10 @@ function Invoke-Verify {
     $curText = if ($curPath -and (Test-Path -LiteralPath $curPath -PathType Leaf)) { Read-Text $curPath } else { '' }
     $isCombined = $curText.StartsWith($ProfileMarker)
     $isSafeDirect = $curText.StartsWith($SafeDirectMarker)
-    Say ("订阅页配置：{0}；双出口设置：{1}" -f $(if ($curSub -and $curSub.Name) { $curSub.Name } else { '未知' }), $dualText) 'Cyan'
+    $ipv6GuardProfile = $curText -match '(?m)^[ \t]*#\s*setup-clash-ai:\s*ipv6-guard-begin\b'
+    $ipv6GuardMode = $ipv6GuardMerge -or $ipv6GuardProfile
+    $actual = @(); $mergedRules = @()
+    Say ("订阅页配置：{0}；双出口设置：{1}{2}" -f $(if ($curSub -and $curSub.Name) { $curSub.Name } else { '未知' }), $dualText, $(if ($ipv6GuardMode) { '；IPv6 策略：guard' } else { '' })) 'Cyan'
     if (-not $isCombined -and -not $isSafeDirect) {
         Mark '失败' '当前配置' '未找到脚本的组合配置或安全直连标记'
     } else {
@@ -1634,11 +1649,78 @@ function Invoke-Verify {
         if ($r) { Mark '信息' 'TUN 关闭时系统路由选择' $r.InterfaceAlias }
     }
     Mark '跳过' '实际拦截、DNS 路径和出口 IP' '未验证，未采集本机拒绝记录或授权出口证据，无法判定'
-    # 组合配置只走 IPv4：物理网卡上有公网 IPv6 时，IPv6 流量和网页的 WebRTC 可能绕过 Clash
+    # 检查 IPv6：off 模式下物理网卡不应有公网 IPv6；guard 模式下确认 config/profile/TUN 接管 ::/0 与防泄露守卫规则
     $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object Name)
     $v6 = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -match '^[23]' -and $phys -contains $_.InterfaceAlias })
-    if ($v6.Count) { Mark '失败' '物理网卡公网 IPv6 地址' ("{0} 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它：Disable-NetAdapterBinding -Name '{0}' -ComponentID ms_tcpip6" -f $v6[0].InterfaceAlias) }
-    else { Mark '通过' '物理网卡公网 IPv6 地址' '未检出公网 IPv6 地址' }
+    if ($ipv6GuardMode) {
+        $dcVal = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name 'DisabledComponents' -ErrorAction SilentlyContinue).DisabledComponents
+        if ($null -ne $dcVal -and (($dcVal -band 0x10) -ne 0 -or $dcVal -eq 0xFF)) {
+            Mark '提醒' 'Windows 注册表 IPv6 开关' ("Tcpip6\Parameters\DisabledComponents = 0x{0:X}，内核级禁用了物理网卡 IPv6（即使开启网卡绑定也无法获取 IPv6）。如需启用宿主机 IPv6，请管理员运行：Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents 并重启电脑" -f $dcVal)
+        }
+        foreach ($pair in @(@('config.yaml', $cfgText), @('clash-verge.yaml', $mergedText), @('当前订阅配置', $curText))) {
+            $lbl = $pair[0]; $yml = $pair[1]
+            if ($yml -and $yml -match '(?m)^ipv6:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$') {
+                Mark '通过' "$lbl ipv6（guard 模式）" 'true'
+            } else {
+                Mark '失败' "$lbl ipv6（guard 模式）" 'guard 模式下顶层 ipv6 必须为 true，否则 TUN 无法接管 ::/0'
+            }
+        }
+        $profDnsBlock = [regex]::Match($curText, '(?ms)^dns:[ \t]*\r?\n(.*?)(?=^[^ \t#\r\n-]|\z)').Groups[1].Value
+        $mergedDnsBlock = [regex]::Match($mergedText, '(?ms)^dns:[ \t]*\r?\n(.*?)(?=^[^ \t#\r\n-]|\z)').Groups[1].Value
+        if ($profDnsBlock -match '(?m)^  ipv6:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$' -and $mergedDnsBlock -match '(?m)^  ipv6:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$' -and
+            $profDnsBlock -match '(?m)^  fake-ip-range6:[ \t]*[''"]?fc00::/18[''"]?[ \t]*(?:#[^\r\n]*)?\r?$' -and $mergedDnsBlock -match '(?m)^  fake-ip-range6:[ \t]*[''"]?fc00::/18[''"]?[ \t]*(?:#[^\r\n]*)?\r?$') {
+            Mark '通过' 'IPv6 守卫 DNS 设置' 'dns.ipv6 = true，fake-ip-range6 = fc00::/18（ULA 优先走 IPv4 Fake-IP 且避免 Windows DNS 超时）'
+        } else {
+            Mark '失败' 'IPv6 守卫 DNS 设置' '未确认 dns.ipv6: true 与 fake-ip-range6: fc00::/18，请检查覆写或加 -Ipv6Mode guard 完整重跑'
+        }
+        if ($ipv6GuardProfile -and ($actual -contains 'IP-CIDR6,::/0,REJECT,no-resolve') -and ($mergedRules -contains 'IP-CIDR6,::/0,REJECT,no-resolve')) {
+            Mark '通过' 'IPv6 守卫规则' '已启用 IP-CIDR6,::/0,REJECT,no-resolve 兜底拦截'
+        } else {
+            Mark '失败' 'IPv6 守卫规则' '当前配置或合并文件缺少 IP-CIDR6,::/0,REJECT,no-resolve，请加 -Ipv6Mode guard 重跑并激活'
+        }
+        if (-not $strictRouteOk) {
+            Mark '提醒' 'IPv6 守卫与严格路由' 'guard 模式下未确认 strict-route 为 true，多网卡 IPv6 DNS 与路由隔离能力会减弱'
+        }
+        if ($v6.Count) {
+            $physV6Names = (@($v6 | ForEach-Object InterfaceAlias | Select-Object -Unique)) -join '、'
+            $v6Route = Find-NetRoute -RemoteIPAddress '2001:4860:4860::8888' -ErrorAction SilentlyContinue | Where-Object DestinationPrefix | Select-Object -First 1
+            if ($tun -and $v6Route -and $v6Route.InterfaceAlias -eq $tunName) {
+                Mark '通过' 'IPv6 守卫与 TUN 接管' ("物理网卡（{0}）保留公网 IPv6，系统 IPv6 默认路由已指向 TUN（{1}）" -f $physV6Names, $tunName)
+            } else {
+                $curOut = if ($v6Route) { $v6Route.InterfaceAlias } else { '无' }
+                Mark '失败' 'IPv6 守卫与 TUN 接管' ("物理网卡（{0}）有公网 IPv6，但系统 IPv6 路由未进入 TUN（当前出口：{1}）！请重载配置或重启 Clash Verge" -f $physV6Names, $curOut)
+            }
+        } else {
+            Mark '通过' 'IPv6 守卫状态' '当前物理网卡无公网 IPv6；已启用 IPv6 Guard 配置（若后续接入带公网 IPv6 的网络，请重载一次 Clash 配置让 TUN 接管 IPv6 路由）'
+        }
+        $physV6Dns = @(Get-DnsClientServerAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+            Where-Object { $phys -contains $_.InterfaceAlias } |
+            ForEach-Object {
+                $nic = $_.InterfaceAlias
+                foreach ($addr in $_.ServerAddresses) {
+                    if ($addr -and $addr -ne '::1' -and $addr -notmatch '^fec0:0:0:ffff::' -and $addr -notmatch '^fdfe:dcba:9876:') {
+                        "${nic}=$addr"
+                    }
+                }
+            } | Select-Object -Unique)
+        if ($physV6Dns.Count) {
+            $dnsState = if ($strictRouteOk) { '提醒' } else { '失败' }
+            $dnsMsg = if ($strictRouteOk) {
+                "检测到物理网卡存在外部 IPv6 DNS（$($physV6Dns -join '、')）；已由 strict-route + dns-hijack 拦截，若实测 DNS 泄露请关闭路由器 RDNSS/DHCPv6 DNS 或改用 -Ipv6Mode off"
+            } else {
+                "检测到物理网卡存在外部 IPv6 DNS（$($physV6Dns -join '、')）且未开启 strict-route，IPv6 DNS 查询可能绕过 TUN 泄露！"
+            }
+            Mark $dnsState '物理网卡 IPv6 DNS' $dnsMsg
+        } else {
+            Mark '通过' '物理网卡 IPv6 DNS' '物理网卡未检出外部 IPv6 DNS 服务器'
+        }
+    } else {
+        if ($v6.Count) { Mark '失败' '物理网卡公网 IPv6 地址' ("{0} 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它：Disable-NetAdapterBinding -Name '{0}' -ComponentID ms_tcpip6，或改用 -Ipv6Mode guard" -f $v6[0].InterfaceAlias) }
+        else { Mark '通过' '物理网卡公网 IPv6 地址' '未检出公网 IPv6 地址' }
+        if ($cfgText -match '(?m)^ipv6:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$' -or $mergedText -match '(?m)^ipv6:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$') {
+            Mark '提醒' 'IPv6 开关' '未启用 ipv6-guard 规则但配置开启了 ipv6: true，建议改回 ipv6: false 或用 -Ipv6Mode guard 重新生成'
+        }
+    }
     if ($cfgText) {
         if ($cfgText -match '(?m)^  stack:\s*(\S+)') {
             $stVal = $Matches[1].Trim("'").Trim('"')
@@ -1960,7 +2042,7 @@ $Template = @'
 
 mode: rule
 allow-lan: false
-ipv6: false
+ipv6: {{IPV6_ENABLED}}
 unified-delay: true
 profile:
   store-selected: true
@@ -2119,7 +2201,7 @@ rules:
   - GEOSITE,category-ai-!cn,AI
   # Google 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
   - GEOIP,google,AI,no-resolve
-{{MESH_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+{{MESH_RULES}}{{INTRANET_RULES}}{{IPV6_GUARD_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
   - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,uu.exe,{{DIRECT_TARGET}}
@@ -2141,7 +2223,7 @@ rules:
   - DOMAIN-SUFFIX,stellarfrp.top,{{DIRECT_TARGET}}
   - IP-CIDR,26.0.0.0/8,{{DIRECT_TARGET}},no-resolve
   - AND,((OR,((PROCESS-NAME,javaw.exe),(PROCESS-NAME,java.exe),(PROCESS-NAME,java),(PROCESS-NAME,Minecraft.Windows.exe),(DST-PORT,25565),(DST-PORT,19132))),(OR,((RULE-SET,loyal-private),(GEOSITE,private),(RULE-SET,loyal-direct),(RULE-SET,loyal-lancidr),(GEOIP,private),(IP-CIDR,26.0.0.0/8,no-resolve),(RULE-SET,loyal-cncidr),(GEOIP,CN)))),{{DIRECT_TARGET}}
-{{GAME_RULES}}{{INTRANET_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
+{{GAME_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,{{DIRECT_TARGET}}
   - GEOSITE,private,{{DIRECT_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2161,9 +2243,9 @@ rules:
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  ipv6: false
+  ipv6: {{DNS_IPV6}}
   enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
+  fake-ip-range: 198.18.0.1/16{{DNS_FAKE_IP_RANGE6}}
 {{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
@@ -2217,7 +2299,7 @@ $SafeTemplate = @'
 
 mode: rule
 allow-lan: false
-ipv6: false
+ipv6: {{IPV6_ENABLED}}
 unified-delay: true
 profile:
   store-selected: true
@@ -2251,7 +2333,7 @@ rule-providers:
     interval: 86400{{SAFE_RULE_PROXY}}
 
 rules:
-{{SAFE_BLOCK_RULES}}{{MESH_RULES}}{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
+{{SAFE_BLOCK_RULES}}{{MESH_RULES}}{{INTRANET_RULES}}{{IPV6_GUARD_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
   - RULE-SET,loyal-private,{{SAFE_TARGET}}
   - GEOSITE,private,{{SAFE_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2260,9 +2342,9 @@ rules:
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  ipv6: false
+  ipv6: {{DNS_IPV6}}
   enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
+  fake-ip-range: 198.18.0.1/16{{DNS_FAKE_IP_RANGE6}}
 {{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   default-nameserver: [223.5.5.5, 119.29.29.29]
   direct-nameserver: {{SAFE_DNS}}
@@ -2485,7 +2567,7 @@ try {
         if ($ExportMobile) { Invoke-ExportMobile $ExportMobile }
         Pause-End; return
     }
-    $setupBound = @('DryRun', 'Subscriptions', 'AiKeywords', 'TimeZone', 'AdBlock', 'DualExit', 'DefaultAdapter', 'ClashAdapter', 'LanDns', 'IntranetDomains', 'MeshVpn', 'MeshCidrs', 'MeshDomains', 'SafeDirectScope', 'ChainNodes', 'GameAccel', 'RestartClash', 'SkipSystem') | Where-Object { $PSBoundParameters.ContainsKey($_) }
+    $setupBound = @('DryRun', 'Subscriptions', 'AiKeywords', 'TimeZone', 'AdBlock', 'DualExit', 'DefaultAdapter', 'ClashAdapter', 'LanDns', 'IntranetDomains', 'MeshVpn', 'MeshCidrs', 'MeshDomains', 'Ipv6Mode', 'SafeDirectScope', 'ChainNodes', 'GameAccel', 'RestartClash', 'SkipSystem') | Where-Object { $PSBoundParameters.ContainsKey($_) }
     if ($ExportMobile -and $setupBound.Count -eq 0) {
         Invoke-ExportMobile $ExportMobile
         Pause-End; return
@@ -2660,10 +2742,14 @@ try {
         if ($meshDomainList.Count) { $meshParts += "中继域 $($meshDomainList -join '、')" }
         Say ("  异地组网兼容：{0}" -f ($meshParts -join '；'))
     }
+    if ($Ipv6Mode -eq 'guard') {
+        Say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT）'
+    }
     if ($SafeDirectScope -eq 'claude-only') {
         Say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
     }
     if ($SkipSystem) { Say '  系统设置：按 -SkipSystem 不动' }
+    elseif ($Ipv6Mode -eq 'guard') { Say '  系统设置：设时区与对时，保留物理网卡 IPv6（guard 模式由 TUN 兜底拦截未白名单的公网 IPv6）' }
     else { Say '  系统设置：设时区与对时，并关闭物理网卡的 IPv6（防绕过 Clash 泄露与超时卡顿）' }
     if (-not $DryRun -and -not $Yes) {
         Say '  执行时需要先退出 Clash Verge；退出期间 TUN 会断开，所有流量（包括 AI）都会直连。' 'Yellow'
@@ -2752,10 +2838,25 @@ try {
         $intranetSnifferSkip += "`n    # setup-clash-ai: intranet-end"
     }
     $combMesh = Build-MeshBlocks $meshVpnList $meshCidrList $meshDomainList $directTarget $directDns
+    $ipv6Enabled = if ($Ipv6Mode -eq 'guard') { 'true' } else { 'false' }
+    $dnsIpv6 = if ($Ipv6Mode -eq 'guard') { 'true' } else { 'false' }
+    $dnsFakeIpRange6 = if ($Ipv6Mode -eq 'guard') { "`n  fake-ip-range6: fc00::/18" } else { '' }
+    $ipv6GuardRules = if ($Ipv6Mode -eq 'guard') {
+        @(
+            '  # setup-clash-ai: ipv6-guard-begin'
+            '  # IPv6 防泄露守卫（ipv6-mode=guard）：保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0 后放行回环、链路本地与 ULA（fd00::/8，避开 fc00::/18 Fake-IPv6 池），其余直连公网/NAT64 IPv6 一律 REJECT'
+            '  - IP-CIDR6,::1/128,DIRECT,no-resolve'
+            '  - IP-CIDR6,fe80::/10,DIRECT,no-resolve'
+            '  - IP-CIDR6,fd00::/8,DIRECT,no-resolve'
+            '  - IP-CIDR6,ff00::/8,DIRECT,no-resolve'
+            '  - IP-CIDR6,::/0,REJECT,no-resolve'
+            '  # setup-clash-ai: ipv6-guard-end'
+        ) -join "`n" | ForEach-Object { $_ + "`n" }
+    } else { '' }
     function Expand-Shared([string]$t) {
         return $t.Replace('{{SHARED_CLAUDE_CORE}}', $SharedRulesAndDns.ClaudeCore.TrimEnd()).Replace('{{SHARED_AI_CORE}}', $SharedRulesAndDns.AiCore.TrimEnd()).Replace('{{SHARED_AI_EXCLUDE}}', $SharedRulesAndDns.AiExclude.TrimEnd()).Replace('{{SHARED_FAKE_IP_FILTER}}', $SharedRulesAndDns.FakeIpFilter.TrimEnd()).Replace('{{SHARED_SNIFFER}}', $SharedRulesAndDns.Sniffer.TrimEnd())
     }
-    $profileText = (Expand-Shared $Template).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{MESH_RULES}}', $combMesh.Rules).Replace('{{GAME_RULES}}', $gameRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $combMesh.FakeIp).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $combMesh.DnsPolicy).Replace('{{PRIVATE_DNS}}', $privateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $combMesh.SnifferSkip) + "`n"
+    $profileText = (Expand-Shared $Template).Replace('{{IPV6_ENABLED}}', $ipv6Enabled).Replace('{{DNS_IPV6}}', $dnsIpv6).Replace('{{DNS_FAKE_IP_RANGE6}}', $dnsFakeIpRange6).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{MESH_RULES}}', $combMesh.Rules).Replace('{{IPV6_GUARD_RULES}}', $ipv6GuardRules).Replace('{{GAME_RULES}}', $gameRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $combMesh.FakeIp).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $combMesh.DnsPolicy).Replace('{{PRIVATE_DNS}}', $privateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $combMesh.SnifferSkip) + "`n"
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     if ($DualExit -ne 'no') {
@@ -2775,8 +2876,8 @@ try {
     }
     $safeScope = Get-SafeDirectScopeBlocks $SafeDirectScope
     $safeMesh = Build-MeshBlocks $meshVpnList $meshCidrList $meshDomainList $safeTarget $safeDns
-    $safeBase = $SafeTemplate.Replace('{{SAFE_SCOPE_PROVIDERS}}', $safeScope.Providers).Replace('{{SAFE_BLOCK_RULES}}', $safeScope.Rules).Replace('{{SAFE_BLOCK_DNS}}', $safeScope.Dns)
-    $safeProfileText = (Expand-Shared $safeBase).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{MESH_RULES}}', $safeMesh.Rules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $safeMesh.FakeIp).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $safeMesh.DnsPolicy).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $safeMesh.SnifferSkip) + "`n"
+    $safeBase = $SafeTemplate.Replace('{{IPV6_ENABLED}}', $ipv6Enabled).Replace('{{DNS_IPV6}}', $dnsIpv6).Replace('{{DNS_FAKE_IP_RANGE6}}', $dnsFakeIpRange6).Replace('{{SAFE_SCOPE_PROVIDERS}}', $safeScope.Providers).Replace('{{SAFE_BLOCK_RULES}}', $safeScope.Rules).Replace('{{SAFE_BLOCK_DNS}}', $safeScope.Dns)
+    $safeProfileText = (Expand-Shared $safeBase).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{MESH_RULES}}', $safeMesh.Rules).Replace('{{IPV6_GUARD_RULES}}', $ipv6GuardRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $safeMesh.FakeIp).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $safeMesh.DnsPolicy).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $safeMesh.SnifferSkip) + "`n"
 
     if ($AdBlock -ne 'on') {
         function Remove-AdBlockRules([string]$t) {
@@ -2876,22 +2977,38 @@ try {
         Say '已开启自动对时（阿里云、微软 NTP）'
     } catch { Say "自动对时没设好：$($_.Exception.Message)" 'Yellow' } }
 
-    # 系统：关闭物理网卡的 IPv6（组合配置 ipv6: false，TUN 不接管 ::/0，留着 IPv6 会绕过 Clash）
+    # 系统：物理网卡 IPv6（off 模式关闭物理网卡 IPv6；guard 模式保留物理网卡 IPv6 并交由 TUN ::/0 守卫拦截）
     if (-not $SkipSystem) {
-        $v6Targets = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object Name)
-        if ($DualExit -ne 'no' -and $ClashAdapter -and ($v6Targets -notcontains $ClashAdapter)) { $v6Targets += $ClashAdapter }
-        $v6Closed = @()
-        foreach ($nic in $v6Targets) {
-            $b = Get-NetAdapterBinding -Name $nic -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
-            if ($b -and $b.Enabled) {
-                try {
-                    Disable-NetAdapterBinding -Name $nic -ComponentID ms_tcpip6 -Confirm:$false
-                    $v6Closed += $nic
-                } catch { Say "没关掉 $nic 的 IPv6：$($_.Exception.Message)" 'Yellow' }
+        if ($Ipv6Mode -eq 'guard') {
+            $dcVal = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name 'DisabledComponents' -ErrorAction SilentlyContinue).DisabledComponents
+            if ($null -ne $dcVal -and (($dcVal -band 0x10) -ne 0 -or $dcVal -eq 0xFF)) {
+                Say ("注意：检测到 Windows 注册表 Tcpip6\Parameters\DisabledComponents = 0x{0:X}（内核级禁用物理网卡 IPv6）。如需启用宿主机 IPv6，请管理员运行：Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents 并重启电脑。" -f $dcVal) 'Yellow'
             }
+            $v6OffUp = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
+                $b = Get-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+                if ($b -and -not $b.Enabled) { $_.Name }
+            })
+            if ($v6OffUp.Count) {
+                Say ("物理网卡 IPv6（guard 模式）：保留不关闭。检测到活动网卡「{0}」当前已关闭 IPv6，如需启用供异地组网 P2P 直连，请运行：Enable-NetAdapterBinding -Name '{1}' -ComponentID ms_tcpip6" -f ($v6OffUp -join '、'), $v6OffUp[0]) 'Yellow'
+            } else {
+                Say '物理网卡 IPv6（guard 模式）：保留启用状态（由 TUN 兜底拦截未白名单的公网 IPv6）'
+            }
+        } else {
+            $v6Targets = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object Name)
+            if ($DualExit -ne 'no' -and $ClashAdapter -and ($v6Targets -notcontains $ClashAdapter)) { $v6Targets += $ClashAdapter }
+            $v6Closed = @()
+            foreach ($nic in $v6Targets) {
+                $b = Get-NetAdapterBinding -Name $nic -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+                if ($b -and $b.Enabled) {
+                    try {
+                        Disable-NetAdapterBinding -Name $nic -ComponentID ms_tcpip6 -Confirm:$false
+                        $v6Closed += $nic
+                    } catch { Say "没关掉 $nic 的 IPv6：$($_.Exception.Message)" 'Yellow' }
+                }
+            }
+            if ($v6Closed.Count) { Say ("已关闭物理网卡 IPv6：{0}" -f ($v6Closed -join '、')) }
+            else { Say '物理网卡的 IPv6 已经关闭' }
         }
-        if ($v6Closed.Count) { Say ("已关闭物理网卡 IPv6：{0}" -f ($v6Closed -join '、')) }
-        else { Say '物理网卡的 IPv6 已经关闭' }
     }
 
     # 系统：双出口
@@ -2935,7 +3052,7 @@ try {
     }
     Set-TopKey $cfg 'mode' 'rule'
     Set-TopKey $cfg 'allow-lan' 'false'
-    Set-TopKey $cfg 'ipv6' 'false'
+    Set-TopKey $cfg 'ipv6' $(if ($Ipv6Mode -eq 'guard') { 'true' } else { 'false' })
     Set-TunKey $cfg 'stack' 'mixed'
     Set-TunKey $cfg 'auto-route' 'true'
     Set-TunKey $cfg 'strict-route' $(if ($GameAccel) { 'false' } else { 'true' })
@@ -2957,6 +3074,7 @@ try {
     }
     $merge = "# 由 Setup-ClashAI.ps1 生成（原文件已备份）`nprofile:`n  store-selected: true`n  store-fake-ip: true`n"
     if ($GameAccel) { $merge += "# setup-clash-ai game-accel: true`n" }
+    if ($Ipv6Mode -eq 'guard') { $merge += "# setup-clash-ai ipv6-mode: guard`n" }
     if ($DualExit -ne 'no') { $merge += "# 双出口的设置（-Verify 读这一行，别改）`n# setup-clash-ai dual-exit: mode=$DualExit; clash=$ClashAdapter; default=$DefaultAdapter`n" }
     if ($DualExit -eq 'all') { $merge += "# 双出口 all：Clash 的所有出站都从这块网卡出去`ninterface-name: $ClashAdapter`n" }
     Write-Text "$VergeDir\profiles\Merge.yaml" $merge

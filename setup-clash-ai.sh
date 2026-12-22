@@ -17,6 +17,7 @@
 #   --dual-exit no|all|split      双出口（见下），配合 --default-if 网卡 --clash-if 网卡 --lan-dns 地址
 #   --intranet-domains 域名列表   企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 --lan-dns）
 #   --mesh-vpn 列表               异地组网兼容（easytier / tailscale / zerotier，逗号隔开或 all）；可配合 --mesh-cidrs 网段 与 --mesh-domains 自建中继域名
+#   --ipv6-mode off|guard         IPv6 策略：off（默认，关闭物理网卡 IPv6）或 guard（保留物理网卡 IPv6 供异地组网 P2P 等直连，TUN 接管 ::/0 并启用 ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT 防泄露）
 #   --safe-direct-scope all|claude-only  「安全直连」拒绝范围：all（默认，拒 Google + 全系 AI + Claude）或 claude-only（仅拒 Claude/Anthropic/Persona，适合校园网学术直连）
 #   --game-accel              兼容网游加速器：将 TUN strict-route 设为 false 并启用「游戏防串流」策略组。会减弱路由隔离
 #   --restart-clash           由脚本退出 Clash Verge，改完再自动重新打开（不加就要你自己从托盘图标退出）
@@ -54,7 +55,7 @@ SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
 DEFAULT_IF='' CLASH_IF='' LAN_DNS='' INTRANET_DOMAINS='' CLASH_DIR='' MIHOMO=''
 MESH_VPN='' MESH_CIDRS='' MESH_DOMAINS=''
 INTRANET_LIST=() MESH_VPN_LIST=() MESH_CIDR_LIST=() MESH_DOMAIN_LIST=()
-CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE='' SAFE_DIRECT_SCOPE='all'
+CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE='' SAFE_DIRECT_SCOPE='all' IPV6_MODE='off'
 SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
 
 usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
@@ -71,7 +72,7 @@ while (( $# )); do
         --restart-clash) RESTART_CLASH=1 FULL_SETUP_SET=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--mesh-vpn|--mesh-cidrs|--mesh-domains|--safe-direct-scope|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
+        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--mesh-vpn|--mesh-cidrs|--mesh-domains|--ipv6-mode|--safe-direct-scope|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
             if (( ! has_val )); then
                 (( $# >= 2 )) || { echo "参数 $opt 后面要跟一个值" >&2; exit 2; }
                 val=$2; shift
@@ -89,6 +90,7 @@ while (( $# )); do
                 --mesh-vpn) MESH_VPN=$val FULL_SETUP_SET=1 ;;
                 --mesh-cidrs) MESH_CIDRS=$val FULL_SETUP_SET=1 ;;
                 --mesh-domains) MESH_DOMAINS=$val FULL_SETUP_SET=1 ;;
+                --ipv6-mode) IPV6_MODE=$val FULL_SETUP_SET=1 ;;
                 --safe-direct-scope) SAFE_DIRECT_SCOPE=$val FULL_SETUP_SET=1 ;;
                 --chain-nodes) CHAIN_NODES=$val CHAIN_NODES_SET=1 FULL_SETUP_SET=1 ;;
                 --claude-group) CLAUDE_GROUP=$val FULL_SETUP_SET=1 ;;
@@ -105,6 +107,7 @@ if (( DRY_RUN && UPDATE_NODES )); then echo '--dry-run 与 --update-nodes 不能
 [[ -z $DUAL_EXIT || $DUAL_EXIT =~ ^(no|all|split|yes)$ ]] || { echo '--dual-exit 只能是 no、all 或 split' >&2; exit 2; }
 [[ $CLAUDE_GROUP =~ ^(auto|on|off)$ ]] || { echo '--claude-group 只能是 auto、on 或 off' >&2; exit 2; }
 [[ $SAFE_DIRECT_SCOPE =~ ^(all|claude-only)$ ]] || { echo '--safe-direct-scope 只能是 all 或 claude-only' >&2; exit 2; }
+[[ $IPV6_MODE =~ ^(off|guard)$ ]] || { echo '--ipv6-mode 只能是 off 或 guard' >&2; exit 2; }
 [[ $DUAL_EXIT == yes ]] && DUAL_EXIT=all
 
 VERGE_DIR=${CLASH_DIR:-$DEFAULT_VERGE_DIR}
@@ -708,6 +711,18 @@ read_dual_exit_merge() {
     [[ -n $DE_CLASH ]] && DE_MODE=all
 }
 
+read_ipv6_guard_state() {
+    IPV6_GUARD_MERGE=0 IPV6_GUARD_PROFILE=0 IPV6_GUARD_ACTIVE=0
+    local merge=$VERGE_DIR/profiles/Merge.yaml
+    if [[ -f $merge ]] && grep -Eq '^# setup-clash-ai ipv6-mode:[[:space:]]*guard([[:space:]]|$)' "$merge" 2>/dev/null; then
+        IPV6_GUARD_MERGE=1
+    fi
+    if [[ -n ${CUR_FILE:-} && -f $VERGE_DIR/profiles/$CUR_FILE ]] && grep -Eq '^[[:space:]]*#[[:space:]]*setup-clash-ai:[[:space:]]*ipv6-guard-begin([[:space:]]|$)' "$VERGE_DIR/profiles/$CUR_FILE" 2>/dev/null; then
+        IPV6_GUARD_PROFILE=1
+    fi
+    if (( IPV6_GUARD_MERGE || IPV6_GUARD_PROFILE )); then IPV6_GUARD_ACTIVE=1; fi
+}
+
 read_active_profile_state() {
     CUR_UID='' CUR_NAME='' CUR_FILE='' CUR_IDX=-1 COMBINED_ACTIVE=0 SAFE_ACTIVE=0
     local i first
@@ -851,6 +866,18 @@ verify_common_configs_and_env() {
                 mark 提醒 '网游加速器与 TUN strict-route 冲突' '已启用游戏加速器兼容配置但 config.yaml 的 strict-route 仍为 true，建议加 --game-accel 重跑脚本或改为 false'
             fi
         fi
+        if (( IPV6_GUARD_ACTIVE )); then
+            if grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
+                mark 通过 '基础配置 IPv6（guard 模式）' 'ipv6 = true'
+            else
+                mark 失败 '基础配置 IPv6（guard 模式）' 'guard 模式下 config.yaml 的 ipv6 必须为 true，否则 TUN 无法接管 ::/0'
+            fi
+            if ! grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
+                mark 提醒 'IPv6 守卫与严格路由' 'guard 模式下未确认 strict-route: true，多网卡 IPv6 DNS 与路由隔离能力会减弱'
+            fi
+        elif grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
+            mark 提醒 '基础配置 IPv6' '未启用 ipv6-guard 规则但 config.yaml 开启了 ipv6: true，建议改为 false 或加 --ipv6-mode guard 重跑'
+        fi
     fi
     if [[ ! -f $VERGE_DIR/verge.yaml ]]; then mark 失败 'Verge 配置' '文件缺失'
     else
@@ -874,7 +901,8 @@ verify_common_configs_and_env() {
 verify_local_state() {
     local tun_if=$1 profile runtime
     read_active_profile_state
-    say "离线检查：当前配置 ${CUR_NAME:-未知}，TUN ${tun_if:-未检测到}。不发起外网请求。" "$CYAN"
+    read_ipv6_guard_state
+    say "离线检查：当前配置 ${CUR_NAME:-未知}，TUN ${tun_if:-未检测到}$( (( IPV6_GUARD_ACTIVE )) && printf '，IPv6 策略 guard' )。不发起外网请求。" "$CYAN"
     [[ -n $tun_if ]] || mark 失败 'TUN' '未检测到预期虚拟网卡'
     runtime=$(api /configs) && perl -MJSON::PP -0777 -e '
         my $c = decode_json(<STDIN>);
@@ -882,6 +910,13 @@ verify_local_state() {
     ' <<< "$runtime" 2>/dev/null &&
         mark 通过 '本地控制接口' 'rule、TUN 开启、allow-lan 关闭' ||
         mark 失败 '本地控制接口' '无法确认运行中的模式、TUN 或共享设置'
+    if (( IPV6_GUARD_ACTIVE )) && [[ -n $runtime ]]; then
+        if perl -MJSON::PP -0777 -e 'my $c = decode_json(<STDIN>); exit !($c->{ipv6});' <<< "$runtime" 2>/dev/null; then
+            mark 通过 '内核运行态 IPv6 接管' 'ipv6 = true'
+        else
+            mark 失败 '内核运行态 IPv6 接管' '运行中的内核 ipv6 不是 true，TUN 不会接管 IPv6，请重载配置或重启 Clash Verge'
+        fi
+    fi
     profile=$VERGE_DIR/profiles/$CUR_FILE
     if (( ! SAFE_ACTIVE && ! COMBINED_ACTIVE )); then
         mark 失败 '当前配置' '没有识别到组合配置或安全直连'
@@ -889,6 +924,27 @@ verify_local_state() {
     fi
     if ! grep -q '^mode: rule$' "$profile" || ! grep -q '^allow-lan: false$' "$profile"; then
         mark 失败 '当前配置' '模式或局域网共享设置不符，请完整重跑'
+    fi
+    if (( IPV6_GUARD_ACTIVE )); then
+        local prof_dns_v6 prof_fip6 merged_file=$VERGE_DIR/clash-verge.yaml merged_dns_v6='' merged_fip6=''
+        prof_dns_v6=$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  ipv6:/ { sub(/^  ipv6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$profile" 2>/dev/null)
+        prof_fip6=$(unquote "$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  fake-ip-range6:/ { sub(/^  fake-ip-range6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$profile" 2>/dev/null)")
+        if grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$profile" && [[ $prof_dns_v6 == true && $prof_fip6 == 'fc00::/18' ]] &&
+           (( IPV6_GUARD_PROFILE )) && grep -qx '  - IP-CIDR6,::/0,REJECT,no-resolve' "$profile"; then
+            mark 通过 '当前配置 IPv6 守卫规则' 'ipv6: true、dns.ipv6: true、fake-ip-range6: fc00::/18、IP-CIDR6,::/0,REJECT,no-resolve'
+        else
+            mark 失败 '当前配置 IPv6 守卫规则' '缺少 ipv6: true、dns.ipv6: true、fake-ip-range6: fc00::/18 或 IP-CIDR6,::/0,REJECT,no-resolve，请加 --ipv6-mode guard 完整重跑'
+        fi
+        if [[ -f $merged_file ]]; then
+            merged_dns_v6=$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  ipv6:/ { sub(/^  ipv6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$merged_file" 2>/dev/null)
+            merged_fip6=$(unquote "$(awk '/^dns:/ { f=1; next } f && /^[^[:space:]#]/ { f=0 } f && /^  fake-ip-range6:/ { sub(/^  fake-ip-range6:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$merged_file" 2>/dev/null)")
+            if grep -Eq '^ipv6:[[:space:]]*true([[:space:]]|$)' "$merged_file" && [[ $merged_dns_v6 == true && $merged_fip6 == 'fc00::/18' ]] &&
+               grep -Eq '^[[:space:]]*-[[:space:]]*IP-CIDR6,::/0,REJECT,no-resolve([[:space:]]|$)' "$merged_file"; then
+                mark 通过 '合并文件 IPv6 守卫设置' 'clash-verge.yaml 已启用 ipv6: true、fake-ip-range6: fc00::/18 与 ::/0 REJECT'
+            else
+                mark 失败 '合并文件 IPv6 守卫设置' 'clash-verge.yaml 的 ipv6、fake-ip-range6 或 ::/0 REJECT 规则不符，请检查覆写并重载配置'
+            fi
+        fi
     fi
     local dns_state
     if dns_state=$(perl -e "$MOBILE_CHAIN_PL" -- check-dns-group "$profile"); then
@@ -2019,7 +2075,7 @@ if ($cmd eq 'export-mobile') {
     my %rs_target;
     my $skip_block = '';
     for my $l (@{$sections{rules} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b/) { $skip_block = $1; next; }
         if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*-\s*PROCESS-NAME,/;
         next if $l =~ /,(?:Minecraft兜底|游戏防串流)(?:\s|,|$)/;
@@ -2037,10 +2093,12 @@ if ($cmd eq 'export-mobile') {
     my @clean_dns;
     $skip_block = '';
     for my $l (@{$sections{dns} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b/) { $skip_block = $1; next; }
         if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*listen:\s*/;
+        next if $l =~ /^\s*fake-ip-range6:\s*/;
         my $dl = $l;
+        $dl = '  ipv6: false' if $dl =~ /^\s*ipv6:\s*(?:true|false)\s*(?:#.*)?$/;
         if ($legacy_dns && $dl =~ /^\s*# DNS 规则表第 4 条：.*经 DNS 层节点/) {
             $dl =~ s/经 DNS 层节点/经「其他」组/;
         } elsif ($dl !~ /^\s*#/ && $dl =~ /$dns_route/) {
@@ -2059,7 +2117,7 @@ if ($cmd eq 'export-mobile') {
     my @clean_sniffer;
     $skip_block = '';
     for my $l (@{$sections{sniffer} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b/) { $skip_block = $1; next; }
         if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         push @clean_sniffer, $l;
     }
@@ -2300,7 +2358,7 @@ IFS= read -r -d '' TEMPLATE <<'YAML' || true
 
 mode: rule
 allow-lan: false
-ipv6: false
+ipv6: {{IPV6_ENABLED}}
 unified-delay: true
 profile:
   store-selected: true
@@ -2459,7 +2517,7 @@ rules:
   - GEOSITE,category-ai-!cn,AI
   # Google 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
   - GEOIP,google,AI,no-resolve
-{{MESH_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+{{MESH_RULES}}{{INTRANET_RULES}}{{IPV6_GUARD_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
   - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,uu.exe,{{DIRECT_TARGET}}
@@ -2481,7 +2539,7 @@ rules:
   - DOMAIN-SUFFIX,stellarfrp.top,{{DIRECT_TARGET}}
   - IP-CIDR,26.0.0.0/8,{{DIRECT_TARGET}},no-resolve
   - AND,((OR,((PROCESS-NAME,javaw.exe),(PROCESS-NAME,java.exe),(PROCESS-NAME,java),(PROCESS-NAME,Minecraft.Windows.exe),(DST-PORT,25565),(DST-PORT,19132))),(OR,((RULE-SET,loyal-private),(GEOSITE,private),(RULE-SET,loyal-direct),(RULE-SET,loyal-lancidr),(GEOIP,private),(IP-CIDR,26.0.0.0/8,no-resolve),(RULE-SET,loyal-cncidr),(GEOIP,CN)))),{{DIRECT_TARGET}}
-{{GAME_RULES}}{{INTRANET_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
+{{GAME_RULES}}  # 通用规则：Loyalsoldier（带内置 private 离线兜底）。
   - RULE-SET,loyal-private,{{DIRECT_TARGET}}
   - GEOSITE,private,{{DIRECT_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2501,9 +2559,9 @@ rules:
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  ipv6: false
+  ipv6: {{DNS_IPV6}}
   enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
+  fake-ip-range: 198.18.0.1/16{{DNS_FAKE_IP_RANGE6}}
 {{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   # 只用来解析下面 DoH 地址里的域名（这里写的全是 IP，基本用不到）。
   default-nameserver: [223.5.5.5, 119.29.29.29]
@@ -2558,7 +2616,7 @@ IFS= read -r -d '' SAFE_TEMPLATE <<'YAML' || true
 
 mode: rule
 allow-lan: false
-ipv6: false
+ipv6: {{IPV6_ENABLED}}
 unified-delay: true
 profile:
   store-selected: true
@@ -2592,7 +2650,7 @@ rule-providers:
     interval: 86400{{SAFE_RULE_PROXY}}
 
 rules:
-{{SAFE_BLOCK_RULES}}{{MESH_RULES}}{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
+{{SAFE_BLOCK_RULES}}{{MESH_RULES}}{{INTRANET_RULES}}{{IPV6_GUARD_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
   - RULE-SET,loyal-private,{{SAFE_TARGET}}
   - GEOSITE,private,{{SAFE_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -2601,9 +2659,9 @@ rules:
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  ipv6: false
+  ipv6: {{DNS_IPV6}}
   enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
+  fake-ip-range: 198.18.0.1/16{{DNS_FAKE_IP_RANGE6}}
 {{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   default-nameserver: [223.5.5.5, 119.29.29.29]
   direct-nameserver: {{SAFE_DNS}}
@@ -2872,9 +2930,19 @@ build_and_validate_profiles() {
     }
     build_mesh_blocks "$direct_target" "$direct_dns"
     local comb_mesh_rules=$MESH_RULES_OUT comb_mesh_fake_ip=$MESH_FAKE_IP_OUT comb_mesh_dns_policy=$MESH_DNS_POLICY_OUT comb_mesh_sniffer=$MESH_SNIFFER_SKIP_OUT
+    local ipv6_enabled='false' dns_ipv6='false' dns_fake_ip_range6='' ipv6_guard_rules=''
+    if [[ $IPV6_MODE == guard ]]; then
+        ipv6_enabled='true'
+        dns_ipv6='true'
+        dns_fake_ip_range6=$'\n  fake-ip-range6: fc00::/18'
+        ipv6_guard_rules=$'  # setup-clash-ai: ipv6-guard-begin\n  # IPv6 防泄露守卫（ipv6-mode=guard）：保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0 后放行回环、链路本地与 ULA（fd00::/8，避开 fc00::/18 Fake-IPv6 池），其余直连公网/NAT64 IPv6 一律 REJECT\n  - IP-CIDR6,::1/128,DIRECT,no-resolve\n  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n  - IP-CIDR6,fd00::/8,DIRECT,no-resolve\n  - IP-CIDR6,ff00::/8,DIRECT,no-resolve\n  - IP-CIDR6,::/0,REJECT,no-resolve\n  # setup-clash-ai: ipv6-guard-end\n'
+    fi
 
     ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{IPV6_ENABLED}}' "$ipv6_enabled"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{DNS_IPV6}}' "$dns_ipv6"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{DNS_FAKE_IP_RANGE6}}' "$dns_fake_ip_range6"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{TOP_PROXIES}}' "$top_proxies"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{PROVIDERS}}' "$prov"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{CHAIN_GROUPS}}' "$chain_groups"; PROFILE_TEXT=$REPLY_STR
@@ -2888,6 +2956,7 @@ build_and_validate_profiles() {
     replace_tok "$PROFILE_TEXT" '{{CLAUDE_TARGET}}' "$claude_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DIRECT_TARGET}}' "$direct_target"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{MESH_RULES}}' "$comb_mesh_rules"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{IPV6_GUARD_RULES}}' "$ipv6_guard_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{GAME_RULES}}' "$game_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; PROFILE_TEXT=$REPLY_STR
@@ -2979,7 +3048,10 @@ YAML
 YAML
     fi
     build_mesh_blocks "$safe_target" "$safe_dns"
-    replace_tok "$SAFE_TEMPLATE" '{{SAFE_SCOPE_PROVIDERS}}' "$safe_scope_providers"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_TEMPLATE" '{{IPV6_ENABLED}}' "$ipv6_enabled"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{DNS_IPV6}}' "$dns_ipv6"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{DNS_FAKE_IP_RANGE6}}' "$dns_fake_ip_range6"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_SCOPE_PROVIDERS}}' "$safe_scope_providers"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_BLOCK_RULES}}' "$safe_block_rules"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_BLOCK_DNS}}' "$safe_block_dns"; SAFE_PROFILE_TEXT=$REPLY_STR
     expand_shared "$SAFE_PROFILE_TEXT"; SAFE_PROFILE_TEXT=$REPLY_STR
@@ -2989,6 +3061,7 @@ YAML
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_TARGET}}' "$safe_target"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{SAFE_RULE_PROXY}}' "$safe_rule_proxy"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{MESH_RULES}}' "$MESH_RULES_OUT"; SAFE_PROFILE_TEXT=$REPLY_STR
+    replace_tok "$SAFE_PROFILE_TEXT" '{{IPV6_GUARD_RULES}}' "$ipv6_guard_rules"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_RULES}}' "$intranet_rules"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{INTRANET_FAKE_IP}}' "$intranet_fake_ip"; SAFE_PROFILE_TEXT=$REPLY_STR
     replace_tok "$SAFE_PROFILE_TEXT" '{{MESH_FAKE_IP}}' "$MESH_FAKE_IP_OUT"; SAFE_PROFILE_TEXT=$REPLY_STR
@@ -3085,6 +3158,7 @@ write_verge_and_profiles() {
     {
         printf '# 由 %s 生成（原文件已备份）\nprofile:\n  store-selected: true\n  store-fake-ip: true\n' "$SCRIPT_NAME"
         if (( GAME_ACCEL )); then printf '# setup-clash-ai game-accel: true\n'; fi
+        if [[ $IPV6_MODE == guard ]]; then printf '# setup-clash-ai ipv6-mode: guard\n'; fi
         if [[ $DUAL_EXIT != no ]]; then printf '# 双出口的设置（--verify 读这一行，别改）\n# setup-clash-ai dual-exit: mode=%s; clash=%s; default=%s\n' "$DUAL_EXIT" "$CLASH_IF" "$DEFAULT_IF"; fi
         if [[ $DUAL_EXIT == all ]]; then printf '# 双出口 all：Clash 的所有出站都从这块网卡出去\ninterface-name: %s\n' "$CLASH_IF"; fi
     } | atomic_write "$merge_path" || die '写全局扩展覆写配置失败。'
@@ -3343,17 +3417,54 @@ verify() {
         done
     fi
     verify_local_state "$tun_if"
-    # 组合配置只走 IPv4：物理网卡上有公网 IPv6 或 IPv6 默认路由时，流量和 WebRTC 可能绕过 Clash
+    # 检查 IPv6：off 模式下物理网卡不应有公网 IPv6 或默认路由；guard 模式下确认 TUN 接管公网 IPv6 且无未隔离的外部 IPv6 DNS
     v6='' v6rt=''
     for d in /sys/class/net/*; do
         n=${d##*/}
         [[ -e $d/device ]] && ip -6 -o addr show dev "$n" scope global 2>/dev/null | grep -q . && { v6=$n; break; }
     done
-    v6rt=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
-    [[ -n $tun_if && $v6rt == "$tun_if" ]] && v6rt=''
-    if [[ -n $v6 ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "$v6 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它（NetworkManager：nmcli connection modify 连接名 ipv6.method disabled）"
-    elif [[ -n $v6rt ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "存在经 $v6rt 出去的 IPv6 默认路由，可能绕过 Clash。请关掉 $v6rt 的 IPv6"
-    else mark 通过 '没有绕过 Clash 的 IPv6' '物理网卡上都没有公网 IPv6，且无 IPv6 默认路由'; fi
+    if (( IPV6_GUARD_ACTIVE )); then
+        local tun_v6_if='' tun_v6_tbl=0 v6dns=''
+        tun_v6_if=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+        if [[ -n $tun_if ]] && ip -6 route show table all dev "$tun_if" 2>/dev/null | grep -qE '^(default|::/1|8000::/1|2000::/3)\b'; then
+            tun_v6_tbl=1
+        fi
+        if [[ -n $v6 ]]; then
+            if [[ -n $tun_if ]] && { [[ $tun_v6_if == "$tun_if" ]] || (( tun_v6_tbl )); }; then
+                mark 通过 'IPv6 守卫与 TUN 接管' "物理网卡 ${v6} 保留公网 IPv6，TUN（${tun_if}）已接管 IPv6 路由并启用 ::/0 REJECT 兜底"
+            else
+                mark 失败 'IPv6 守卫与 TUN 接管' "物理网卡 ${v6} 有公网 IPv6，但 TUN（${tun_if:-未检测到}）未接管 IPv6 路由（当前出口：${tun_v6_if:-无}）！请重载配置或重启 Clash Verge"
+            fi
+        else
+            mark 通过 'IPv6 守卫状态' '当前物理网卡无公网 IPv6；已启用 IPv6 Guard 配置（接入带 IPv6 网络后请重载一次 Clash 让 TUN 接管 IPv6 路由）'
+        fi
+        if command -v nmcli >/dev/null 2>&1; then
+            for d in /sys/class/net/*; do
+                n=${d##*/}
+                [[ -e $d/device ]] || continue
+                v6dns=$(nmcli -g IP6.DNS device show "$n" 2>/dev/null | tr ' |' '\n\n' | grep ':' | grep -vE '^(::1|fdfe:dcba:9876:)' | head -1)
+                [[ -n $v6dns ]] && break
+            done
+        fi
+        if [[ -z $v6dns && -r /etc/resolv.conf ]]; then
+            v6dns=$(awk '$1 == "nameserver" && $2 ~ /:/ { print $2 }' /etc/resolv.conf 2>/dev/null | grep -vE '^(::1|fdfe:dcba:9876:)' | head -1)
+        fi
+        if [[ -n $v6dns ]]; then
+            if grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
+                mark 提醒 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）；建议在 NetworkManager 中设置 ipv6.ignore-auto-dns yes 避免绕过风险"
+            else
+                mark 失败 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）且未启用 strict-route，IPv6 DNS 可能绕过 TUN 泄露！请设置 ipv6.ignore-auto-dns yes"
+            fi
+        else
+            mark 通过 '系统 IPv6 DNS' '未检出外部 IPv6 DNS 服务器'
+        fi
+    else
+        v6rt=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+        [[ -n $tun_if && $v6rt == "$tun_if" ]] && v6rt=''
+        if [[ -n $v6 ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "$v6 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它（NetworkManager：nmcli connection modify 连接名 ipv6.method disabled），或改用 --ipv6-mode guard"
+        elif [[ -n $v6rt ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "存在经 $v6rt 出去的 IPv6 默认路由，可能绕过 Clash。请关掉 $v6rt 的 IPv6，或改用 --ipv6-mode guard"
+        else mark 通过 '没有绕过 Clash 的 IPv6' '物理网卡上都没有公网 IPv6，且无 IPv6 默认路由'; fi
+    fi
     if [[ -n $tun_if && $(cat "/proc/sys/net/ipv4/conf/$tun_if/rp_filter" 2>/dev/null) == 1 ]]; then
         mark 提醒 '反向路径校验' '若遇丢包，请检查 TUN 接口的严格反向路径校验，脚本不修改全局策略'
     fi
@@ -3426,7 +3537,7 @@ set_ntp() {
 }
 # 只修改当前默认出口或用户选定双出口的活动物理连接。按 UUID 记录原值。
 configure_active_links() {
-    local dev uuid method metric wanted mw
+    local dev uuid method ignore_v6_dns metric wanted mw
     local -a devices=() changes=()
     if ! command -v nmcli >/dev/null 2>&1; then
         say '未找到 NetworkManager，跳过连接设置，请检查当前网络 IPv6 和路由优先级。' "$YELLOW"
@@ -3448,6 +3559,7 @@ configure_active_links() {
             continue
         fi
         method=$(nmcli -g ipv6.method connection show uuid "$uuid" 2>/dev/null)
+        ignore_v6_dns=$(nmcli -g ipv6.ignore-auto-dns connection show uuid "$uuid" 2>/dev/null)
         metric=$(nmcli -g ipv4.route-metric connection show uuid "$uuid" 2>/dev/null)
         if [[ -z $method || ! $metric =~ ^-?[0-9]+$ ]]; then
             say "$dev 无法备份完整原值，跳过修改。" "$YELLOW"
@@ -3460,21 +3572,33 @@ configure_active_links() {
             elif [[ -n $mw ]] && (( mw >= 600 )); then wanted=100; fi
         fi
         changes=()
-        [[ $method == disabled ]] || changes+=(ipv6.method disabled)
+        if [[ $IPV6_MODE == guard ]]; then
+            if [[ $method == disabled ]]; then
+                say "$dev 当前连接的 ipv6.method 为 disabled（guard 模式保留不改动）；如需启用宿主机 IPv6，可运行：sudo nmcli connection modify uuid $uuid ipv6.method auto && sudo nmcli device reapply $dev" "$YELLOW"
+            fi
+            [[ $ignore_v6_dns == yes ]] || changes+=(ipv6.ignore-auto-dns yes)
+        else
+            [[ $method == disabled ]] || changes+=(ipv6.method disabled)
+        fi
         [[ $metric == "$wanted" ]] || changes+=(ipv4.route-metric "$wanted")
         (( ${#changes[@]} )) || continue
-        printf 'device=%s uuid=%s ipv6.method=%s ipv4.route-metric=%s\n' "$dev" "$uuid" "$method" "$metric" >> "$BACKUP_DIR/system-state.txt" ||
+        printf 'device=%s uuid=%s ipv6.method=%s ipv6.ignore-auto-dns=%s ipv4.route-metric=%s\n' "$dev" "$uuid" "$method" "${ignore_v6_dns:-no}" "$metric" >> "$BACKUP_DIR/system-state.txt" ||
             die '不能备份活动连接，停止修改网络。'
         if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") != "$uuid" ]] ||
            ! "${SUDO[@]}" nmcli connection modify uuid "$uuid" "${changes[@]}" ||
-           [[ $(nmcli -g ipv6.method connection show uuid "$uuid") != disabled ||
-              $(nmcli -g ipv4.route-metric connection show uuid "$uuid") != "$wanted" ]]; then
+           [[ $(nmcli -g ipv4.route-metric connection show uuid "$uuid") != "$wanted" ]] ||
+           { [[ $IPV6_MODE == guard ]] && [[ $(nmcli -g ipv6.ignore-auto-dns connection show uuid "$uuid") != yes ]]; } ||
+           { [[ $IPV6_MODE != guard ]] && [[ $(nmcli -g ipv6.method connection show uuid "$uuid") != disabled ]]; }; then
             say "$dev 活动连接改变或写入无法确认，请核对备份。" "$YELLOW"
             continue
         fi
         if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") == "$uuid" ]] &&
            "${SUDO[@]}" nmcli device reapply "$dev" >/dev/null 2>&1; then
-            say "$dev 当前连接已更新，IPv6 设为 disabled，IPv4 跃点数 $wanted。"
+            if [[ $IPV6_MODE == guard ]]; then
+                say "$dev 当前连接已更新（guard 模式保留 ipv6.method=${method}，已设 ipv6.ignore-auto-dns=yes，IPv4 跃点数 $wanted）。"
+            else
+                say "$dev 当前连接已更新，IPv6 设为 disabled，IPv4 跃点数 $wanted。"
+            fi
         else
             say "$dev 连接档案已更新，重新连接后再验证。" "$YELLOW"
         fi
@@ -3558,10 +3682,14 @@ main() {
         (( ${#MESH_DOMAIN_LIST[@]} )) && mesh_parts+=("中继域 $(join_by '、' "${MESH_DOMAIN_LIST[@]}")")
         say "  异地组网兼容：$(join_by '；' "${mesh_parts[@]}")"
     fi
+    if [[ $IPV6_MODE == guard ]]; then
+        say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT）'
+    fi
     if [[ $SAFE_DIRECT_SCOPE == claude-only ]]; then
         say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
     fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
+    elif [[ $IPV6_MODE == guard ]]; then say '  系统设置：设时区与对时，保留活动连接 IPv6 并关闭其自动 IPv6 DNS（guard 模式由 TUN 兜底拦截），双出口调整跃点数'
     else say '  系统设置：设时区与对时，仅关闭当前默认出口或选中双出口活动档案的 IPv6，双出口调整跃点数'; fi
     if (( ! DRY_RUN && ! YES )); then
         say '  执行时需要先退出 Clash Verge；退出期间 TUN 会断开，所有流量（包括 AI）都会直连。' "$YELLOW"
@@ -3605,7 +3733,7 @@ main() {
     load_lines "$VERGE_DIR/config.yaml"
     set_top_key mode rule
     set_top_key allow-lan false
-    set_top_key ipv6 false
+    if [[ $IPV6_MODE == guard ]]; then set_top_key ipv6 true; else set_top_key ipv6 false; fi
     set_tun_key device Mihomo
     set_tun_key stack mixed
     set_tun_key auto-route true

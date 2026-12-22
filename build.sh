@@ -125,6 +125,7 @@ proxy-providers:
 EOF
 
     replace_tok "$combined_tmpl" '{{BUILD_COMBINED_HEADER}}' "$manual_comb_hdr"; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{IPV6_ENABLED}}' 'false'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{BUILD_COMBINED_PROVIDERS}}' "$manual_comb_prov"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{CHAIN_GROUPS}}' "$manual_chain_grp"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AI_PROXIES}}' '[REJECT]'; comb_manual=$REPLY_STR
@@ -141,10 +142,13 @@ EOF
     replace_tok "$comb_manual" '{{DIRECT_TARGET}}' 'DIRECT'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{GAME_RULES}}' "$manual_game_rules"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{MESH_RULES}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{IPV6_GUARD_RULES}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_RULES}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_FAKE_IP}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{MESH_FAKE_IP}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{DNS_IPV6}}' 'false'; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{DNS_FAKE_IP_RANGE6}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{PROXY_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{DIRECT_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_DNS_POLICY}}' ''; comb_manual=$REPLY_STR
@@ -211,6 +215,7 @@ EOF
 EOF
 
     replace_tok "$safe_tmpl" '{{BUILD_SAFE_HEADER}}' "$manual_safe_hdr"; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{IPV6_ENABLED}}' 'false'; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_SCOPE_PROVIDERS}}' "$manual_safe_prov"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_BLOCK_RULES}}' "$manual_safe_rules"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_BLOCK_DNS}}' "$manual_safe_dns"; safe_manual=$REPLY_STR
@@ -223,10 +228,13 @@ EOF
     replace_tok "$safe_manual" '{{SHARED_AI_EXCLUDE}}' "$ai_exclude"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_RULE_PROXY}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{MESH_RULES}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{IPV6_GUARD_RULES}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_RULES}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_FAKE_IP}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{MESH_FAKE_IP}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{DNS_IPV6}}' 'false'; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{DNS_FAKE_IP_RANGE6}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_DNS}}' "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_DNS_POLICY}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{MESH_DNS_POLICY}}' ''; safe_manual=$REPLY_STR

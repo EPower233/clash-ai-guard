@@ -114,25 +114,47 @@ verify() {
         done
     fi
     verify_local_state "$tun_if"
-    # 组合配置只走 IPv4：物理网卡上有公网 IPv6、IPv6 默认路由或 IPv6 DNS 时，流量可能绕过 Clash 导致卡顿与真实 IP 泄露
+    # 检查 IPv6：off 模式下物理网卡不应有公网 IPv6/默认路由/IPv6 DNS；guard 模式下确认 TUN 接管公网 IPv6 且无未隔离的外部 IPv6 DNS
     v6='' v6rt='' v6dns=''
     list_nics
     for i in "${!NIC_DEV[@]}"; do
         ifconfig "${NIC_DEV[i]}" 2>/dev/null | awk '$1 == "inet6" { print $2 }' | grep -qE '^[23]' && { v6=${NIC_DEV[i]}; break; }
     done
     v6rt=$(route -n get -inet6 2001:4860:4860::8888 2>/dev/null | awk '$1 == "interface:" { print $2; exit }')
-    [[ $v6rt == utun* ]] && v6rt=''
-    v6dns=$(scutil --dns 2>/dev/null | awk '/nameserver\[[0-9]+\] : [0-9a-fA-F]*:/ { print $3 }' | grep -vE '^(::1|fe80:)' | head -1)
-    if [[ -n $v6 ]]; then
-        v6svc=$(service_of "$v6")
-        mark 失败 '没有绕过 Clash 的 IPv6' "$v6 有公网 IPv6，流量会绕过 Clash 导致卡顿与真实地区泄露。关掉它：sudo networksetup -setv6off '${v6svc:-网络服务名}'"
-    elif [[ -n $v6rt ]]; then
-        v6svc=$(service_of "$v6rt")
-        mark 失败 '没有绕过 Clash 的 IPv6' "存在经 $v6rt 出去的 IPv6 默认路由，可能绕过 Clash。关掉它：sudo networksetup -setv6off '${v6svc:-网络服务名}'"
-    elif [[ -n $v6dns ]]; then
-        mark 失败 '没有绕过 Clash 的 IPv6' "系统 DNS 里还有 IPv6 服务器（$v6dns），可能绕过 IPv4 TUN。请对当前网络服务执行：sudo networksetup -setv6off 'Wi-Fi'"
+    if (( IPV6_GUARD_ACTIVE )); then
+        v6dns=$(scutil --dns 2>/dev/null | awk '/nameserver\[[0-9]+\] : [0-9a-fA-F]*:/ { print $3 }' | grep -vE '^(::1|fdfe:dcba:9876:)' | head -1)
+        if [[ -n $v6 ]]; then
+            if [[ $v6rt == utun* ]]; then
+                mark 通过 'IPv6 守卫与 TUN 接管' "物理网卡 ${v6} 保留公网 IPv6，IPv6 默认路由已进入 ${v6rt} 并启用 ::/0 REJECT 兜底"
+            else
+                mark 失败 'IPv6 守卫与 TUN 接管' "物理网卡 ${v6} 有公网 IPv6，但 IPv6 默认路由未进入 TUN（当前出口：${v6rt:-无}）！请重载配置或重启 Clash Verge"
+            fi
+        else
+            mark 通过 'IPv6 守卫状态' '当前物理网卡无公网 IPv6；已启用 IPv6 Guard 配置（接入带 IPv6 网络后请重载一次 Clash 让 TUN 接管 IPv6 路由）'
+        fi
+        if [[ -n $v6dns ]]; then
+            if grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
+                mark 提醒 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）；请核实是否存在 DNS 泄露，必要时在路由器关闭 RDNSS/DHCPv6 DNS 或改用 --ipv6-mode off"
+            else
+                mark 失败 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）且未启用 strict-route，IPv6 DNS 可能绕过 TUN 泄露！"
+            fi
+        else
+            mark 通过 '系统 IPv6 DNS' '未检出外部 IPv6 DNS 服务器'
+        fi
     else
-        mark 通过 '没有绕过 Clash 的 IPv6' '无公网 IPv6、无 IPv6 默认路由、无 IPv6 DNS'
+        [[ $v6rt == utun* ]] && v6rt=''
+        v6dns=$(scutil --dns 2>/dev/null | awk '/nameserver\[[0-9]+\] : [0-9a-fA-F]*:/ { print $3 }' | grep -vE '^(::1|fe80:)' | head -1)
+        if [[ -n $v6 ]]; then
+            v6svc=$(service_of "$v6")
+            mark 失败 '没有绕过 Clash 的 IPv6' "$v6 有公网 IPv6，流量会绕过 Clash 导致卡顿与真实地区泄露。关掉它：sudo networksetup -setv6off '${v6svc:-网络服务名}'，或改用 --ipv6-mode guard"
+        elif [[ -n $v6rt ]]; then
+            v6svc=$(service_of "$v6rt")
+            mark 失败 '没有绕过 Clash 的 IPv6' "存在经 $v6rt 出去的 IPv6 默认路由，可能绕过 Clash。关掉它：sudo networksetup -setv6off '${v6svc:-网络服务名}'，或改用 --ipv6-mode guard"
+        elif [[ -n $v6dns ]]; then
+            mark 失败 '没有绕过 Clash 的 IPv6' "系统 DNS 里还有 IPv6 服务器（$v6dns），可能绕过 IPv4 TUN。请对当前网络服务执行：sudo networksetup -setv6off 'Wi-Fi'"
+        else
+            mark 通过 '没有绕过 Clash 的 IPv6' '无公网 IPv6、无 IPv6 默认路由、无 IPv6 DNS'
+        fi
     fi
     listen=$(netstat -anv -p udp 2>/dev/null | awk '$4 ~ /[.:]1053$/ { print $4 }')
     if [[ -z $listen ]]; then mark 失败 'DNS 只监听本机' '未检测到预期监听端口，无法确认'
@@ -288,7 +310,7 @@ main() {
     if (( ! SKIP_SYSTEM )); then
         [[ $TIMEZONE != skip ]] && { [[ $(current_timezone) != "$TIMEZONE" ]] || auto_timezone_on; } && need_tz=1
         [[ $cur_ntp != "$NTP_SERVER" ]] && need_ntp=1
-        (( ${#V6_SERVICES[@]} )) && need_v6=1
+        [[ $IPV6_MODE == off ]] && (( ${#V6_SERVICES[@]} )) && need_v6=1
     fi
 
     # 汇总
@@ -311,6 +333,9 @@ main() {
         (( ${#MESH_CIDR_LIST[@]} )) && mesh_parts+=("网段 $(join_by '、' "${MESH_CIDR_LIST[@]}")")
         (( ${#MESH_DOMAIN_LIST[@]} )) && mesh_parts+=("中继域 $(join_by '、' "${MESH_DOMAIN_LIST[@]}")")
         say "  异地组网兼容：$(join_by '；' "${mesh_parts[@]}")"
+    fi
+    if [[ $IPV6_MODE == guard ]]; then
+        say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT）'
     fi
     if [[ $SAFE_DIRECT_SCOPE == claude-only ]]; then
         say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
@@ -363,14 +388,28 @@ main() {
     else
         if (( need_tz )); then set_timezone; elif [[ $TIMEZONE != skip ]]; then say "时区已经是 $TIMEZONE"; fi
         if (( need_ntp )); then set_ntp; else say "对时服务器已经是 $NTP_SERVER"; fi
-        disable_ipv6_services
+        if [[ $IPV6_MODE == guard ]]; then
+            local svc_m
+            local -a off_svcs=()
+            for k in "${PHYS_SERVICES[@]}"; do
+                svc_m=$(service_ipv6_mode "$k")
+                [[ $svc_m == Off || $svc_m == Link-local* ]] && off_svcs+=("$k")
+            done
+            if (( ${#off_svcs[@]} )); then
+                say "物理网卡 IPv6（guard 模式）：保留不关闭。检测到「$(join_by '、' "${off_svcs[@]}")」当前未开启 IPv6，如需启用请运行：sudo networksetup -setv6automatic '${off_svcs[0]}'" "$YELLOW"
+            else
+                say '物理网卡 IPv6（guard 模式）：保留启用状态（由 TUN 兜底拦截未白名单的公网 IPv6）'
+            fi
+        else
+            disable_ipv6_services
+        fi
         if [[ $DUAL_EXIT != no ]]; then set_dual_exit_network; fi
     fi
 
     load_lines "$VERGE_DIR/config.yaml"
     set_top_key mode rule
     set_top_key allow-lan false
-    set_top_key ipv6 false
+    if [[ $IPV6_MODE == guard ]]; then set_top_key ipv6 true; else set_top_key ipv6 false; fi
     set_tun_key stack mixed
     set_tun_key auto-route true
     if (( GAME_ACCEL )); then set_tun_key strict-route false; else set_tun_key strict-route true; fi

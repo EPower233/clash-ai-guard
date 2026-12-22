@@ -92,17 +92,54 @@ verify() {
         done
     fi
     verify_local_state "$tun_if"
-    # 组合配置只走 IPv4：物理网卡上有公网 IPv6 或 IPv6 默认路由时，流量和 WebRTC 可能绕过 Clash
+    # 检查 IPv6：off 模式下物理网卡不应有公网 IPv6 或默认路由；guard 模式下确认 TUN 接管公网 IPv6 且无未隔离的外部 IPv6 DNS
     v6='' v6rt=''
     for d in /sys/class/net/*; do
         n=${d##*/}
         [[ -e $d/device ]] && ip -6 -o addr show dev "$n" scope global 2>/dev/null | grep -q . && { v6=$n; break; }
     done
-    v6rt=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
-    [[ -n $tun_if && $v6rt == "$tun_if" ]] && v6rt=''
-    if [[ -n $v6 ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "$v6 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它（NetworkManager：nmcli connection modify 连接名 ipv6.method disabled）"
-    elif [[ -n $v6rt ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "存在经 $v6rt 出去的 IPv6 默认路由，可能绕过 Clash。请关掉 $v6rt 的 IPv6"
-    else mark 通过 '没有绕过 Clash 的 IPv6' '物理网卡上都没有公网 IPv6，且无 IPv6 默认路由'; fi
+    if (( IPV6_GUARD_ACTIVE )); then
+        local tun_v6_if='' tun_v6_tbl=0 v6dns=''
+        tun_v6_if=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+        if [[ -n $tun_if ]] && ip -6 route show table all dev "$tun_if" 2>/dev/null | grep -qE '^(default|::/1|8000::/1|2000::/3)\b'; then
+            tun_v6_tbl=1
+        fi
+        if [[ -n $v6 ]]; then
+            if [[ -n $tun_if ]] && { [[ $tun_v6_if == "$tun_if" ]] || (( tun_v6_tbl )); }; then
+                mark 通过 'IPv6 守卫与 TUN 接管' "物理网卡 ${v6} 保留公网 IPv6，TUN（${tun_if}）已接管 IPv6 路由并启用 ::/0 REJECT 兜底"
+            else
+                mark 失败 'IPv6 守卫与 TUN 接管' "物理网卡 ${v6} 有公网 IPv6，但 TUN（${tun_if:-未检测到}）未接管 IPv6 路由（当前出口：${tun_v6_if:-无}）！请重载配置或重启 Clash Verge"
+            fi
+        else
+            mark 通过 'IPv6 守卫状态' '当前物理网卡无公网 IPv6；已启用 IPv6 Guard 配置（接入带 IPv6 网络后请重载一次 Clash 让 TUN 接管 IPv6 路由）'
+        fi
+        if command -v nmcli >/dev/null 2>&1; then
+            for d in /sys/class/net/*; do
+                n=${d##*/}
+                [[ -e $d/device ]] || continue
+                v6dns=$(nmcli -g IP6.DNS device show "$n" 2>/dev/null | tr ' |' '\n\n' | grep ':' | grep -vE '^(::1|fdfe:dcba:9876:)' | head -1)
+                [[ -n $v6dns ]] && break
+            done
+        fi
+        if [[ -z $v6dns && -r /etc/resolv.conf ]]; then
+            v6dns=$(awk '$1 == "nameserver" && $2 ~ /:/ { print $2 }' /etc/resolv.conf 2>/dev/null | grep -vE '^(::1|fdfe:dcba:9876:)' | head -1)
+        fi
+        if [[ -n $v6dns ]]; then
+            if grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
+                mark 提醒 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）；建议在 NetworkManager 中设置 ipv6.ignore-auto-dns yes 避免绕过风险"
+            else
+                mark 失败 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）且未启用 strict-route，IPv6 DNS 可能绕过 TUN 泄露！请设置 ipv6.ignore-auto-dns yes"
+            fi
+        else
+            mark 通过 '系统 IPv6 DNS' '未检出外部 IPv6 DNS 服务器'
+        fi
+    else
+        v6rt=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+        [[ -n $tun_if && $v6rt == "$tun_if" ]] && v6rt=''
+        if [[ -n $v6 ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "$v6 有公网 IPv6，IPv6 流量可能绕过 Clash。关掉它（NetworkManager：nmcli connection modify 连接名 ipv6.method disabled），或改用 --ipv6-mode guard"
+        elif [[ -n $v6rt ]]; then mark 失败 '没有绕过 Clash 的 IPv6' "存在经 $v6rt 出去的 IPv6 默认路由，可能绕过 Clash。请关掉 $v6rt 的 IPv6，或改用 --ipv6-mode guard"
+        else mark 通过 '没有绕过 Clash 的 IPv6' '物理网卡上都没有公网 IPv6，且无 IPv6 默认路由'; fi
+    fi
     if [[ -n $tun_if && $(cat "/proc/sys/net/ipv4/conf/$tun_if/rp_filter" 2>/dev/null) == 1 ]]; then
         mark 提醒 '反向路径校验' '若遇丢包，请检查 TUN 接口的严格反向路径校验，脚本不修改全局策略'
     fi
@@ -175,7 +212,7 @@ set_ntp() {
 }
 # 只修改当前默认出口或用户选定双出口的活动物理连接。按 UUID 记录原值。
 configure_active_links() {
-    local dev uuid method metric wanted mw
+    local dev uuid method ignore_v6_dns metric wanted mw
     local -a devices=() changes=()
     if ! command -v nmcli >/dev/null 2>&1; then
         say '未找到 NetworkManager，跳过连接设置，请检查当前网络 IPv6 和路由优先级。' "$YELLOW"
@@ -197,6 +234,7 @@ configure_active_links() {
             continue
         fi
         method=$(nmcli -g ipv6.method connection show uuid "$uuid" 2>/dev/null)
+        ignore_v6_dns=$(nmcli -g ipv6.ignore-auto-dns connection show uuid "$uuid" 2>/dev/null)
         metric=$(nmcli -g ipv4.route-metric connection show uuid "$uuid" 2>/dev/null)
         if [[ -z $method || ! $metric =~ ^-?[0-9]+$ ]]; then
             say "$dev 无法备份完整原值，跳过修改。" "$YELLOW"
@@ -209,21 +247,33 @@ configure_active_links() {
             elif [[ -n $mw ]] && (( mw >= 600 )); then wanted=100; fi
         fi
         changes=()
-        [[ $method == disabled ]] || changes+=(ipv6.method disabled)
+        if [[ $IPV6_MODE == guard ]]; then
+            if [[ $method == disabled ]]; then
+                say "$dev 当前连接的 ipv6.method 为 disabled（guard 模式保留不改动）；如需启用宿主机 IPv6，可运行：sudo nmcli connection modify uuid $uuid ipv6.method auto && sudo nmcli device reapply $dev" "$YELLOW"
+            fi
+            [[ $ignore_v6_dns == yes ]] || changes+=(ipv6.ignore-auto-dns yes)
+        else
+            [[ $method == disabled ]] || changes+=(ipv6.method disabled)
+        fi
         [[ $metric == "$wanted" ]] || changes+=(ipv4.route-metric "$wanted")
         (( ${#changes[@]} )) || continue
-        printf 'device=%s uuid=%s ipv6.method=%s ipv4.route-metric=%s\n' "$dev" "$uuid" "$method" "$metric" >> "$BACKUP_DIR/system-state.txt" ||
+        printf 'device=%s uuid=%s ipv6.method=%s ipv6.ignore-auto-dns=%s ipv4.route-metric=%s\n' "$dev" "$uuid" "$method" "${ignore_v6_dns:-no}" "$metric" >> "$BACKUP_DIR/system-state.txt" ||
             die '不能备份活动连接，停止修改网络。'
         if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") != "$uuid" ]] ||
            ! "${SUDO[@]}" nmcli connection modify uuid "$uuid" "${changes[@]}" ||
-           [[ $(nmcli -g ipv6.method connection show uuid "$uuid") != disabled ||
-              $(nmcli -g ipv4.route-metric connection show uuid "$uuid") != "$wanted" ]]; then
+           [[ $(nmcli -g ipv4.route-metric connection show uuid "$uuid") != "$wanted" ]] ||
+           { [[ $IPV6_MODE == guard ]] && [[ $(nmcli -g ipv6.ignore-auto-dns connection show uuid "$uuid") != yes ]]; } ||
+           { [[ $IPV6_MODE != guard ]] && [[ $(nmcli -g ipv6.method connection show uuid "$uuid") != disabled ]]; }; then
             say "$dev 活动连接改变或写入无法确认，请核对备份。" "$YELLOW"
             continue
         fi
         if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") == "$uuid" ]] &&
            "${SUDO[@]}" nmcli device reapply "$dev" >/dev/null 2>&1; then
-            say "$dev 当前连接已更新，IPv6 设为 disabled，IPv4 跃点数 $wanted。"
+            if [[ $IPV6_MODE == guard ]]; then
+                say "$dev 当前连接已更新（guard 模式保留 ipv6.method=${method}，已设 ipv6.ignore-auto-dns=yes，IPv4 跃点数 $wanted）。"
+            else
+                say "$dev 当前连接已更新，IPv6 设为 disabled，IPv4 跃点数 $wanted。"
+            fi
         else
             say "$dev 连接档案已更新，重新连接后再验证。" "$YELLOW"
         fi
@@ -307,10 +357,14 @@ main() {
         (( ${#MESH_DOMAIN_LIST[@]} )) && mesh_parts+=("中继域 $(join_by '、' "${MESH_DOMAIN_LIST[@]}")")
         say "  异地组网兼容：$(join_by '；' "${mesh_parts[@]}")"
     fi
+    if [[ $IPV6_MODE == guard ]]; then
+        say '  IPv6 策略：guard（保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0，ULA Fake-IPv6 fc00::/18 + 兜底 ::/0 REJECT）'
+    fi
     if [[ $SAFE_DIRECT_SCOPE == claude-only ]]; then
         say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
     fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
+    elif [[ $IPV6_MODE == guard ]]; then say '  系统设置：设时区与对时，保留活动连接 IPv6 并关闭其自动 IPv6 DNS（guard 模式由 TUN 兜底拦截），双出口调整跃点数'
     else say '  系统设置：设时区与对时，仅关闭当前默认出口或选中双出口活动档案的 IPv6，双出口调整跃点数'; fi
     if (( ! DRY_RUN && ! YES )); then
         say '  执行时需要先退出 Clash Verge；退出期间 TUN 会断开，所有流量（包括 AI）都会直连。' "$YELLOW"
@@ -354,7 +408,7 @@ main() {
     load_lines "$VERGE_DIR/config.yaml"
     set_top_key mode rule
     set_top_key allow-lan false
-    set_top_key ipv6 false
+    if [[ $IPV6_MODE == guard ]]; then set_top_key ipv6 true; else set_top_key ipv6 false; fi
     set_tun_key device Mihomo
     set_tun_key stack mixed
     set_tun_key auto-route true

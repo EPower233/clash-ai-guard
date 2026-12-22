@@ -2,7 +2,7 @@
 
 mode: rule
 allow-lan: false
-ipv6: false
+ipv6: {{IPV6_ENABLED}}
 unified-delay: true
 profile:
   store-selected: true
@@ -36,7 +36,7 @@ rule-providers:
     interval: 86400{{SAFE_RULE_PROXY}}
 
 rules:
-{{SAFE_BLOCK_RULES}}{{MESH_RULES}}{{INTRANET_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
+{{SAFE_BLOCK_RULES}}{{MESH_RULES}}{{INTRANET_RULES}}{{IPV6_GUARD_RULES}}  # 局域网、广告拦截与其余全部直连（含普通 cn.bing.com 搜索、Cloudflare 验证码、Apple ID 等；带内置 private 离线兜底）
   - RULE-SET,loyal-private,{{SAFE_TARGET}}
   - GEOSITE,private,{{SAFE_TARGET}}
   - RULE-SET,loyal-reject,广告拦截
@@ -45,9 +45,9 @@ rules:
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  ipv6: false
+  ipv6: {{DNS_IPV6}}
   enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
+  fake-ip-range: 198.18.0.1/16{{DNS_FAKE_IP_RANGE6}}
 {{SHARED_FAKE_IP_FILTER}}{{INTRANET_FAKE_IP}}{{MESH_FAKE_IP}}
   default-nameserver: [223.5.5.5, 119.29.29.29]
   direct-nameserver: {{SAFE_DNS}}

@@ -134,10 +134,33 @@ def check_dns(
 
 def check_profile(
     path, ads, chain, *,
-    safe_direct=False, safe_direct_scope="all",
+    safe_direct=False, safe_direct_scope="all", ipv6_mode="off",
     intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(), is_export=False,
 ):
     profile = read_yaml(path)
+    expected_ipv6 = (ipv6_mode == "guard") and not is_export
+    assert profile["ipv6"] is expected_ipv6, (path, profile["ipv6"], expected_ipv6)
+    assert profile["dns"]["ipv6"] is expected_ipv6, (path, profile["dns"]["ipv6"], expected_ipv6)
+    ipv6_guard_rules = (
+        "IP-CIDR6,::1/128,DIRECT,no-resolve",
+        "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+        "IP-CIDR6,fd00::/8,DIRECT,no-resolve",
+        "IP-CIDR6,ff00::/8,DIRECT,no-resolve",
+        "IP-CIDR6,::/0,REJECT,no-resolve",
+    )
+    if expected_ipv6:
+        assert profile["dns"].get("fake-ip-range6") == "fc00::/18", (path, profile["dns"].get("fake-ip-range6"))
+        rules = profile["rules"]
+        indices = [rules.index(r) for r in ipv6_guard_rules]
+        assert indices == sorted(indices), (path, indices)
+        assert indices[-1] < rules.index("RULE-SET,loyal-private,DIRECT"), (path, indices)
+        if "easytier" in mesh_vpn:
+            assert rules.index("PROCESS-NAME,easytier-core.exe,DIRECT") < indices[0], path
+        for dom in intranet_domains:
+            assert rules.index(f"DOMAIN-SUFFIX,{dom},DIRECT") < indices[0], (path, dom)
+    else:
+        assert "fake-ip-range6" not in profile["dns"], path
+        assert "IP-CIDR6,::/0,REJECT,no-resolve" not in profile["rules"], path
     check_dns(
         profile, path, chain, safe_direct,
         intranet_domains=intranet_domains, lan_dns=lan_dns,
@@ -187,9 +210,10 @@ def check_profile(
     return groups
 
 
-def check_export(directory, ads, chain, *, intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=()):
+def check_export(directory, ads, chain, *, ipv6_mode="off", intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=()):
     groups = check_profile(
         directory / "ClashMi-Mobile.yaml", ads, chain,
+        ipv6_mode=ipv6_mode,
         intranet_domains=intranet_domains, lan_dns=lan_dns,
         mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains, is_export=True,
     )
@@ -224,6 +248,7 @@ def main():
     parser.add_argument("--mesh-vpn", default="")
     parser.add_argument("--mesh-cidrs", default="")
     parser.add_argument("--mesh-domains", default="")
+    parser.add_argument("--ipv6-mode", choices=("off", "guard"), default="off")
     parser.add_argument("--safe-direct-scope", choices=("all", "claude-only"), default="all")
     args = parser.parse_args()
     intranet = tuple(d.strip().lower().lstrip("+*.") for d in re.split(r"[,;\s]+", args.intranet_domains) if d.strip())
@@ -235,18 +260,20 @@ def main():
     profiles = {i["name"]: args.sandbox / "profiles" / i["file"] for i in index["items"]}
     check_profile(
         profiles["组合配置"], args.ads, args.chain,
+        ipv6_mode=args.ipv6_mode,
         intranet_domains=intranet, lan_dns=args.lan_dns,
         mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
     )
     check_profile(
         profiles["安全直连"], args.ads, False, safe_direct=True,
-        safe_direct_scope=args.safe_direct_scope,
+        safe_direct_scope=args.safe_direct_scope, ipv6_mode=args.ipv6_mode,
         intranet_domains=intranet, lan_dns=args.lan_dns,
         mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
     )
     if args.export:
         check_export(
             args.export, args.ads, args.chain,
+            ipv6_mode=args.ipv6_mode,
             intranet_domains=intranet, lan_dns=args.lan_dns,
             mesh_vpn=mesh_vpn, mesh_cidrs=mesh_cidrs, mesh_domains=mesh_domains,
         )

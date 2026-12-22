@@ -884,7 +884,7 @@ if ($cmd eq 'export-mobile') {
     my %rs_target;
     my $skip_block = '';
     for my $l (@{$sections{rules} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b/) { $skip_block = $1; next; }
         if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*-\s*PROCESS-NAME,/;
         next if $l =~ /,(?:Minecraft兜底|游戏防串流)(?:\s|,|$)/;
@@ -902,10 +902,12 @@ if ($cmd eq 'export-mobile') {
     my @clean_dns;
     $skip_block = '';
     for my $l (@{$sections{dns} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b/) { $skip_block = $1; next; }
         if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         next if $l =~ /^\s*listen:\s*/;
+        next if $l =~ /^\s*fake-ip-range6:\s*/;
         my $dl = $l;
+        $dl = '  ipv6: false' if $dl =~ /^\s*ipv6:\s*(?:true|false)\s*(?:#.*)?$/;
         if ($legacy_dns && $dl =~ /^\s*# DNS 规则表第 4 条：.*经 DNS 层节点/) {
             $dl =~ s/经 DNS 层节点/经「其他」组/;
         } elsif ($dl !~ /^\s*#/ && $dl =~ /$dns_route/) {
@@ -924,7 +926,7 @@ if ($cmd eq 'export-mobile') {
     my @clean_sniffer;
     $skip_block = '';
     for my $l (@{$sections{sniffer} // []}) {
-        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh)-begin\b/) { $skip_block = $1; next; }
+        if ($l =~ /^\s*#\s*setup-clash-ai:\s*(intranet|mesh|ipv6-guard)-begin\b/) { $skip_block = $1; next; }
         if ($skip_block ne '') { $skip_block = '' if $l =~ /^\s*#\s*setup-clash-ai:\s*\Q$skip_block\E-end\b/; next; }
         push @clean_sniffer, $l;
     }
