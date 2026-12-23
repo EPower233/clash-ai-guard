@@ -132,6 +132,11 @@ verify() {
         else
             mark 通过 'IPv6 守卫状态' '当前物理网卡无公网 IPv6；已启用 IPv6 Guard 配置（接入带 IPv6 网络后请重载一次 Clash 让 TUN 接管 IPv6 路由）'
         fi
+        if [[ $mode == split && -n $clash_if ]] && ifconfig "$clash_if" 2>/dev/null | awk '$1 == "inet6" { print $2 }' | grep -qE '^[23]'; then
+            local clash_v6_svc
+            clash_v6_svc=$(service_of "$clash_if")
+            mark 提醒 '双出口代理网卡 IPv6' "split 模式下纯代理副网卡 ${clash_if} 存在公网 IPv6（可能污染系统 IPv6 选路与 DNS），建议关闭：sudo networksetup -setv6off '${clash_v6_svc:-网络服务名}'"
+        fi
         if [[ -n $v6dns ]]; then
             if grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
                 mark 提醒 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）；请核实是否存在 DNS 泄露，必要时在路由器关闭 RDNSS/DHCPv6 DNS 或改用 --ipv6-mode off"
@@ -389,16 +394,28 @@ main() {
         if (( need_tz )); then set_timezone; elif [[ $TIMEZONE != skip ]]; then say "时区已经是 $TIMEZONE"; fi
         if (( need_ntp )); then set_ntp; else say "对时服务器已经是 $NTP_SERVER"; fi
         if [[ $IPV6_MODE == guard ]]; then
-            local svc_m
+            local svc_m clash_svc_guard=''
             local -a off_svcs=()
+            if [[ $DUAL_EXIT == split && -n $CLASH_IF ]]; then
+                clash_svc_guard=$(service_of "$CLASH_IF")
+                if [[ -n $clash_svc_guard ]]; then
+                    svc_m=$(service_ipv6_mode "$clash_svc_guard")
+                    if [[ $svc_m != Off && $svc_m != Link-local* ]]; then
+                        "${SUDO[@]}" networksetup -setv6off "$clash_svc_guard" >/dev/null 2>&1 &&
+                            say "双出口 split（guard 模式）：已关闭纯代理副网卡「${clash_svc_guard}」的 IPv6（防止热点 IPv6 污染直连路径）" ||
+                            say "没关掉「${clash_svc_guard}」的 IPv6，请手动运行：sudo networksetup -setv6off '${clash_svc_guard}'" "$YELLOW"
+                    fi
+                fi
+            fi
             for k in "${PHYS_SERVICES[@]}"; do
+                [[ -n $clash_svc_guard && $k == "$clash_svc_guard" ]] && continue
                 svc_m=$(service_ipv6_mode "$k")
                 [[ $svc_m == Off || $svc_m == Link-local* ]] && off_svcs+=("$k")
             done
             if (( ${#off_svcs[@]} )); then
                 say "物理网卡 IPv6（guard 模式）：保留不关闭。检测到「$(join_by '、' "${off_svcs[@]}")」当前未开启 IPv6，如需启用请运行：sudo networksetup -setv6automatic '${off_svcs[0]}'" "$YELLOW"
             else
-                say '物理网卡 IPv6（guard 模式）：保留启用状态（由 TUN 兜底拦截未白名单的公网 IPv6）'
+                say '物理网卡 IPv6（guard 模式）：主网卡保留启用状态（国内 IPv6 直连，境外/NAT64 IPv6 由 TUN 拦截）'
             fi
         else
             disable_ipv6_services

@@ -142,7 +142,8 @@ EOF
     replace_tok "$comb_manual" '{{DIRECT_TARGET}}' 'DIRECT'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{GAME_RULES}}' "$manual_game_rules"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{MESH_RULES}}' ''; comb_manual=$REPLY_STR
-    replace_tok "$comb_manual" '{{IPV6_GUARD_RULES}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{IPV6_GUARD_PRE_RULES}}' ''; comb_manual=$REPLY_STR
+    replace_tok "$comb_manual" '{{IPV6_GUARD_POST_RULES}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_RULES}}' ''; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{INTRANET_FAKE_IP}}' ''; comb_manual=$REPLY_STR
@@ -228,7 +229,8 @@ EOF
     replace_tok "$safe_manual" '{{SHARED_AI_EXCLUDE}}' "$ai_exclude"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SAFE_RULE_PROXY}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{MESH_RULES}}' ''; safe_manual=$REPLY_STR
-    replace_tok "$safe_manual" '{{IPV6_GUARD_RULES}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{IPV6_GUARD_PRE_RULES}}' ''; safe_manual=$REPLY_STR
+    replace_tok "$safe_manual" '{{IPV6_GUARD_SAFE_POST_RULES}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_RULES}}' ''; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{SHARED_FAKE_IP_FILTER}}' "$fake_ip_filter"; safe_manual=$REPLY_STR
     replace_tok "$safe_manual" '{{INTRANET_FAKE_IP}}' ''; safe_manual=$REPLY_STR

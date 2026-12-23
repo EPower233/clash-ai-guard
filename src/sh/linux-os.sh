@@ -124,6 +124,9 @@ verify() {
         if [[ -z $v6dns && -r /etc/resolv.conf ]]; then
             v6dns=$(awk '$1 == "nameserver" && $2 ~ /:/ { print $2 }' /etc/resolv.conf 2>/dev/null | grep -vE '^(::1|fdfe:dcba:9876:)' | head -1)
         fi
+        if [[ $mode == split && -n $clash_if ]] && ip -6 -o addr show dev "$clash_if" scope global 2>/dev/null | grep -q .; then
+            mark 提醒 '双出口代理网卡 IPv6' "split 模式下纯代理副网卡 ${clash_if} 存在公网 IPv6（可能污染系统 IPv6 选路与 DNS），建议在 NetworkManager 将该连接设为 ipv6.method disabled"
+        fi
         if [[ -n $v6dns ]]; then
             if grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
                 mark 提醒 '系统 IPv6 DNS' "检测到外部 IPv6 DNS（${v6dns}）；建议在 NetworkManager 中设置 ipv6.ignore-auto-dns yes 避免绕过风险"
@@ -248,10 +251,14 @@ configure_active_links() {
         fi
         changes=()
         if [[ $IPV6_MODE == guard ]]; then
-            if [[ $method == disabled ]]; then
-                say "$dev 当前连接的 ipv6.method 为 disabled（guard 模式保留不改动）；如需启用宿主机 IPv6，可运行：sudo nmcli connection modify uuid $uuid ipv6.method auto && sudo nmcli device reapply $dev" "$YELLOW"
+            if [[ $DUAL_EXIT == split && $dev == "$CLASH_IF" ]]; then
+                [[ $method == disabled ]] || changes+=(ipv6.method disabled)
+            else
+                if [[ $method == disabled ]]; then
+                    say "$dev 当前连接的 ipv6.method 为 disabled（guard 模式保留不改动）；如需启用宿主机 IPv6，可运行：sudo nmcli connection modify uuid $uuid ipv6.method auto && sudo nmcli device reapply $dev" "$YELLOW"
+                fi
+                [[ $ignore_v6_dns == yes ]] || changes+=(ipv6.ignore-auto-dns yes)
             fi
-            [[ $ignore_v6_dns == yes ]] || changes+=(ipv6.ignore-auto-dns yes)
         else
             [[ $method == disabled ]] || changes+=(ipv6.method disabled)
         fi

@@ -1695,10 +1695,30 @@ function Invoke-Verify {
         } else {
             Mark '失败' 'IPv6 守卫 DNS 设置' '未确认 dns.ipv6: true 与 fake-ip-range6: 2001:2::/64，请检查覆写或加 -Ipv6Mode guard 完整重跑'
         }
-        if ($ipv6GuardProfile -and ($actual -contains 'IP-CIDR6,::/0,REJECT,no-resolve') -and ($mergedRules -contains 'IP-CIDR6,::/0,REJECT,no-resolve')) {
-            Mark '通过' 'IPv6 守卫规则' '已启用 IP-CIDR6,::/0,REJECT,no-resolve 兜底拦截'
+        $hasNat64Guard = ($actual -contains 'IP-CIDR6,64:ff9b::/96,REJECT,no-resolve') -and ($mergedRules -contains 'IP-CIDR6,64:ff9b::/96,REJECT,no-resolve')
+        $idxV6Reject = [array]::IndexOf($actual, 'IP-CIDR6,::/0,REJECT,no-resolve')
+        $cnGuardAnchor = if ($isSafeDirect) {
+            if ($curText -match '(?m)^  - name: 直连[ \t]*\r?$') { 'GEOIP,CN,直连,no-resolve' } else { 'GEOIP,CN,DIRECT,no-resolve' }
         } else {
-            Mark '失败' 'IPv6 守卫规则' '当前配置或合并文件缺少 IP-CIDR6,::/0,REJECT,no-resolve，请加 -Ipv6Mode guard 重跑并激活'
+            if ($curText -match '(?m)^  - name: 直连[ \t]*\r?$') { 'RULE-SET,loyal-cncidr,直连,no-resolve' } else { 'RULE-SET,loyal-cncidr,DIRECT,no-resolve' }
+        }
+        $idxCnAnchor = [array]::IndexOf($actual, $cnGuardAnchor)
+        if ($ipv6GuardProfile -and $hasNat64Guard -and $idxV6Reject -ge 0 -and ($mergedRules -contains 'IP-CIDR6,::/0,REJECT,no-resolve') -and $idxCnAnchor -ge 0 -and $idxCnAnchor -lt $idxV6Reject) {
+            Mark '通过' 'IPv6 守卫规则' '已启用 NAT64 阻断、国内 IPv6 放行与 IP-CIDR6,::/0,REJECT,no-resolve 兜底拦截'
+        } else {
+            Mark '失败' 'IPv6 守卫规则' '当前配置或合并文件缺少最新 IPv6 守卫规则（NAT64 阻断 + 国内 IPv6 后置 ::/0 REJECT），请加 -Ipv6Mode guard 完整重跑并激活'
+        }
+        $ppText = (& netsh interface ipv6 show prefixpolicies 2>$null) -join "`n"
+        if ($ppText -match '(?m)^\s*(\d+)\s+\d+\s+2001:2::/64\s*$' -and [int]$Matches[1] -lt 35) {
+            Mark '通过' 'Windows IPv6 前缀策略' ("2001:2::/64 优先级 = {0}（低于 IPv4 35，保持默认 IPv4 优先且避免浏览器 LNA 拦图）" -f $Matches[1])
+        } else {
+            Mark '提醒' 'Windows IPv6 前缀策略' '未设置 2001:2::/64 低优先级前缀策略，Windows 可能将全系统翻转为 IPv6 优先。建议管理员运行：netsh interface ipv6 add prefixpolicy 2001:2::/64 10 14'
+        }
+        if ($de -and $de.Mode -eq 'split' -and $de.Clash) {
+            $clashV6 = @($v6 | Where-Object { $_.InterfaceAlias -eq $de.Clash })
+            if ($clashV6.Count) {
+                Mark '提醒' '双出口代理网卡 IPv6' ("split 模式下纯代理副网卡「$($de.Clash)」存在公网 IPv6（可能污染全系统 IPv6 状态与 DNS），建议关闭：Disable-NetAdapterBinding -Name '$($de.Clash)' -ComponentID ms_tcpip6")
+            }
         }
         if (-not $strictRouteOk) {
             Mark '提醒' 'IPv6 守卫与严格路由' 'guard 模式下未确认 strict-route 为 true，多网卡 IPv6 DNS 与路由隔离能力会减弱'
@@ -2346,14 +2366,23 @@ try {
     $ipv6Enabled = if ($Ipv6Mode -eq 'guard') { 'true' } else { 'false' }
     $dnsIpv6 = if ($Ipv6Mode -eq 'guard') { 'true' } else { 'false' }
     $dnsFakeIpRange6 = if ($Ipv6Mode -eq 'guard') { "`n  fake-ip-range6: 2001:2::/64" } else { '' }
-    $ipv6GuardRules = if ($Ipv6Mode -eq 'guard') {
+    $ipv6GuardPreRules = if ($Ipv6Mode -eq 'guard') {
         @(
             '  # setup-clash-ai: ipv6-guard-begin'
-            '  # IPv6 防泄露守卫（ipv6-mode=guard）：保留物理网卡 IPv6 供白名单进程直连，TUN 接管 ::/0 后放行回环、链路本地与 ULA（fd00::/8），其余未白名单直连公网/NAT64 IPv6 一律 REJECT'
+            '  # IPv6 防泄露守卫前置（ipv6-mode=guard）：放行回环/链路本地/ULA/组播直连，并抢在 lancidr 之前阻断 NAT64（64:ff9b::/96）'
             '  - IP-CIDR6,::1/128,DIRECT,no-resolve'
             '  - IP-CIDR6,fe80::/10,DIRECT,no-resolve'
             '  - IP-CIDR6,fd00::/8,DIRECT,no-resolve'
             '  - IP-CIDR6,ff00::/8,DIRECT,no-resolve'
+            '  - IP-CIDR6,64:ff9b::/96,REJECT,no-resolve'
+            '  - IP-CIDR6,64:ff9b:1::/48,REJECT,no-resolve'
+            '  # setup-clash-ai: ipv6-guard-end'
+        ) -join "`n" | ForEach-Object { $_ + "`n" }
+    } else { '' }
+    $ipv6GuardPostRules = if ($Ipv6Mode -eq 'guard') {
+        @(
+            '  # setup-clash-ai: ipv6-guard-begin'
+            '  # IPv6 防泄露守卫兜底：国内 IPv6（loyal-cncidr）已放行直连，其余未命中代理/国内规则的裸公网 IPv6 一律 REJECT'
             '  - IP-CIDR6,::/0,REJECT,no-resolve'
             '  # setup-clash-ai: ipv6-guard-end'
         ) -join "`n" | ForEach-Object { $_ + "`n" }
@@ -2361,7 +2390,7 @@ try {
     function Expand-Shared([string]$t) {
         return $t.Replace('{{SHARED_CLAUDE_CORE}}', $SharedRulesAndDns.ClaudeCore.TrimEnd()).Replace('{{SHARED_AI_CORE}}', $SharedRulesAndDns.AiCore.TrimEnd()).Replace('{{SHARED_AI_EXCLUDE}}', $SharedRulesAndDns.AiExclude.TrimEnd()).Replace('{{SHARED_FAKE_IP_FILTER}}', $SharedRulesAndDns.FakeIpFilter.TrimEnd()).Replace('{{SHARED_SNIFFER}}', $SharedRulesAndDns.Sniffer.TrimEnd())
     }
-    $profileText = (Expand-Shared $Template).Replace('{{IPV6_ENABLED}}', $ipv6Enabled).Replace('{{DNS_IPV6}}', $dnsIpv6).Replace('{{DNS_FAKE_IP_RANGE6}}', $dnsFakeIpRange6).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{MESH_RULES}}', $combMesh.Rules).Replace('{{IPV6_GUARD_RULES}}', $ipv6GuardRules).Replace('{{GAME_RULES}}', $gameRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $combMesh.FakeIp).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $combMesh.DnsPolicy).Replace('{{PRIVATE_DNS}}', $privateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $combMesh.SnifferSkip) + "`n"
+    $profileText = (Expand-Shared $Template).Replace('{{IPV6_ENABLED}}', $ipv6Enabled).Replace('{{DNS_IPV6}}', $dnsIpv6).Replace('{{DNS_FAKE_IP_RANGE6}}', $dnsFakeIpRange6).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{MESH_RULES}}', $combMesh.Rules).Replace('{{IPV6_GUARD_PRE_RULES}}', $ipv6GuardPreRules).Replace('{{IPV6_GUARD_POST_RULES}}', $ipv6GuardPostRules).Replace('{{GAME_RULES}}', $gameRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $combMesh.FakeIp).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $combMesh.DnsPolicy).Replace('{{PRIVATE_DNS}}', $privateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $combMesh.SnifferSkip) + "`n"
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     if ($DualExit -ne 'no') {
@@ -2379,10 +2408,19 @@ try {
         $safeDns = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"
         $safePrivateDns = if ($LanDns) { "$(YQ $LanDns)" } else { "'system'" }
     }
+    $ipv6GuardSafePostRules = if ($Ipv6Mode -eq 'guard') {
+        @(
+            '  # setup-clash-ai: ipv6-guard-begin'
+            '  # IPv6 防泄露守卫兜底：放行国内 IPv6（GEOIP,CN，避免微信等国内 CDN IPv6 字面量卡死），其余未白名单境外裸公网 IPv6 一律 REJECT'
+            "  - GEOIP,CN,$safeTarget,no-resolve"
+            '  - IP-CIDR6,::/0,REJECT,no-resolve'
+            '  # setup-clash-ai: ipv6-guard-end'
+        ) -join "`n" | ForEach-Object { $_ + "`n" }
+    } else { '' }
     $safeScope = Get-SafeDirectScopeBlocks $SafeDirectScope
     $safeMesh = Build-MeshBlocks $meshVpnList $meshCidrList $meshDomainList $safeTarget $safeDns
     $safeBase = $SafeTemplate.Replace('{{IPV6_ENABLED}}', $ipv6Enabled).Replace('{{DNS_IPV6}}', $dnsIpv6).Replace('{{DNS_FAKE_IP_RANGE6}}', $dnsFakeIpRange6).Replace('{{SAFE_SCOPE_PROVIDERS}}', $safeScope.Providers).Replace('{{SAFE_BLOCK_RULES}}', $safeScope.Rules).Replace('{{SAFE_BLOCK_DNS}}', $safeScope.Dns)
-    $safeProfileText = (Expand-Shared $safeBase).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{MESH_RULES}}', $safeMesh.Rules).Replace('{{IPV6_GUARD_RULES}}', $ipv6GuardRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $safeMesh.FakeIp).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $safeMesh.DnsPolicy).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $safeMesh.SnifferSkip) + "`n"
+    $safeProfileText = (Expand-Shared $safeBase).Replace('{{SAFE_PROXIES}}', $safeProxies).Replace('{{SAFE_GROUP}}', $safeGroup).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{SAFE_TARGET}}', $safeTarget).Replace('{{SAFE_RULE_PROXY}}', $safeRuleProxy).Replace('{{MESH_RULES}}', $safeMesh.Rules).Replace('{{IPV6_GUARD_PRE_RULES}}', $ipv6GuardPreRules).Replace('{{IPV6_GUARD_SAFE_POST_RULES}}', $ipv6GuardSafePostRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $safeMesh.FakeIp).Replace('{{SAFE_DNS}}', $safeDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $safeMesh.DnsPolicy).Replace('{{SAFE_PRIVATE_DNS}}', $safePrivateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $safeMesh.SnifferSkip) + "`n"
 
     if ($AdBlock -ne 'on') {
         function Remove-AdBlockRules([string]$t) {
@@ -2489,16 +2527,47 @@ try {
             if ($null -ne $dcVal -and (($dcVal -band 0x10) -ne 0 -or $dcVal -eq 0xFF)) {
                 Say ("注意：检测到 Windows 注册表 Tcpip6\Parameters\DisabledComponents = 0x{0:X}（内核级禁用物理网卡 IPv6）。如需启用宿主机 IPv6，请管理员运行：Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents 并重启电脑。" -f $dcVal) 'Yellow'
             }
-            $v6OffUp = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
+            try {
+                $ppNow = (& netsh interface ipv6 show prefixpolicies 2>$null) -join "`n"
+                if ($ppNow -match '(?m)^\s*\d+\s+\d+\s+2001:2::/64\s*$') {
+                    & netsh interface ipv6 set prefixpolicy 2001:2::/64 10 14 | Out-Null
+                } else {
+                    & netsh interface ipv6 add prefixpolicy 2001:2::/64 10 14 | Out-Null
+                }
+                if ($LASTEXITCODE -eq 0) {
+                    Say '已设置 IPv6 前缀策略（2001:2::/64 优先级 10 < IPv4 35，保持默认 IPv4 优先且避免浏览器 LNA 拦图）'
+                } else {
+                    Say "设置 2001:2::/64 前缀策略失败（退出码 $LASTEXITCODE），可稍后管理员运行：netsh interface ipv6 add prefixpolicy 2001:2::/64 10 14" 'Yellow'
+                }
+            } catch {
+                Say "设置 2001:2::/64 前缀策略失败：$($_.Exception.Message)" 'Yellow'
+            }
+            if ($DualExit -eq 'split' -and $ClashAdapter) {
+                $cb = Get-NetAdapterBinding -Name $ClashAdapter -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+                if ($cb -and $cb.Enabled) {
+                    try {
+                        Disable-NetAdapterBinding -Name $ClashAdapter -ComponentID ms_tcpip6 -Confirm:$false
+                        Say "双出口 split（guard 模式）：已关闭纯代理副网卡「$ClashAdapter」的 IPv6（防止热点 IPv6 与 RDNSS DNS 污染直连路径）"
+                    } catch { Say "没关掉 $ClashAdapter 的 IPv6：$($_.Exception.Message)" 'Yellow' }
+                }
+            }
+            $v6CheckTargets = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($DualExit -ne 'split' -or $_.Name -ne $ClashAdapter) })
+            $v6OffUp = @($v6CheckTargets | ForEach-Object {
                 $b = Get-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
                 if ($b -and -not $b.Enabled) { $_.Name }
             })
             if ($v6OffUp.Count) {
                 Say ("物理网卡 IPv6（guard 模式）：保留不关闭。检测到活动网卡「{0}」当前已关闭 IPv6，如需启用供异地组网 P2P 直连，请运行：Enable-NetAdapterBinding -Name '{1}' -ComponentID ms_tcpip6" -f ($v6OffUp -join '、'), $v6OffUp[0]) 'Yellow'
             } else {
-                Say '物理网卡 IPv6（guard 模式）：保留启用状态（由 TUN 兜底拦截未白名单的公网 IPv6）'
+                Say '物理网卡 IPv6（guard 模式）：主网卡保留启用状态（国内 IPv6 直连，境外/NAT64 IPv6 由 TUN 拦截）'
             }
         } else {
+            try {
+                $ppNow = (& netsh interface ipv6 show prefixpolicies 2>$null) -join "`n"
+                if ($ppNow -match '(?m)^\s*\d+\s+\d+\s+2001:2::/64\s*$') {
+                    & netsh interface ipv6 delete prefixpolicy 2001:2::/64 | Out-Null
+                }
+            } catch {}
             $v6Targets = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object Name)
             if ($DualExit -ne 'no' -and $ClashAdapter -and ($v6Targets -notcontains $ClashAdapter)) { $v6Targets += $ClashAdapter }
             $v6Closed = @()
@@ -2678,7 +2747,7 @@ try {
     if ($GameAccel -and ([Environment]::GetEnvironmentVariable('JAVA_TOOL_OPTIONS', 'User') -notmatch 'preferIPv4Stack=true')) {
         Say "  游戏加速提示：如有必要仅在游戏启动器设置 JVM 参数 -Djava.net.preferIPv4Stack=true，避免影响其他程序。" 'Yellow'
     }
-    Say "  恢复原样：退出 Clash Verge，把 $backup 里的文件拷回 $VergeDir（网卡原来的跃点数和 IPv6 设置记在同目录的两个 json 里；恢复 IPv6 用 Enable-NetAdapterBinding -Name '网卡名' -ComponentID ms_tcpip6）。"
+    Say ("  恢复原样：退出 Clash Verge，把 $backup 里的文件拷回 $VergeDir（网卡原来的跃点数和 IPv6 设置记在同目录的两个 json 里；恢复 IPv6 用 Enable-NetAdapterBinding -Name '网卡名' -ComponentID ms_tcpip6{0}）。" -f $(if ($Ipv6Mode -eq 'guard') { '；移除 2001:2::/64 前缀策略用 netsh interface ipv6 delete prefixpolicy 2001:2::/64' } else { '' }))
     Pause-End
 } catch {
     Invoke-ReopenClash

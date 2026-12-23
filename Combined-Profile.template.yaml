@@ -6,6 +6,7 @@ mode: rule
 allow-lan: false
 ipv6: false
 unified-delay: true
+tcp-concurrent: true
 profile:
   store-selected: true
   store-fake-ip: true

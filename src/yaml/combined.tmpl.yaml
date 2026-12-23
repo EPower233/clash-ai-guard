@@ -4,6 +4,7 @@ mode: rule
 allow-lan: false
 ipv6: {{IPV6_ENABLED}}
 unified-delay: true
+tcp-concurrent: true
 profile:
   store-selected: true
   store-fake-ip: true
@@ -160,7 +161,7 @@ rules:
   - GEOSITE,category-ai-!cn,AI
   # Google 的 IP 段兜底：不经域名直连 IP 或域名规则失效时的最后一道防线。
   - GEOIP,google,AI,no-resolve
-{{MESH_RULES}}{{INTRANET_RULES}}{{IPV6_GUARD_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
+{{MESH_RULES}}{{INTRANET_RULES}}{{IPV6_GUARD_PRE_RULES}}  # 网游加速器（雷神 / UU 等）自身中转进程与控制域名直连，避免加速器加密隧道再被套进机场代理。
   - PROCESS-NAME,leishenSdk.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,leigod.exe,{{DIRECT_TARGET}}
   - PROCESS-NAME,uu.exe,{{DIRECT_TARGET}}
@@ -195,7 +196,7 @@ rules:
   - RULE-SET,loyal-telegramcidr,其他,no-resolve
   # 已知目的 IP 仍按国内网段直连，未知域名不为此规则额外解析。
   - RULE-SET,loyal-cncidr,{{DIRECT_TARGET}},no-resolve
-  # 其余未命中直连规则的未知境外 QUIC 一律拒绝，改走普通 HTTPS 进「其他」层。
+{{IPV6_GUARD_POST_RULES}}  # 其余未命中直连规则的未知境外 QUIC 一律拒绝，改走普通 HTTPS 进「其他」层。
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
   - MATCH,其他
 

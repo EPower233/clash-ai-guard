@@ -138,29 +138,39 @@ def check_profile(
     intranet_domains=(), lan_dns="", mesh_vpn=(), mesh_cidrs=(), mesh_domains=(), is_export=False,
 ):
     profile = read_yaml(path)
+    assert profile.get("tcp-concurrent") is True, path
     expected_ipv6 = (ipv6_mode == "guard") and not is_export
     assert profile["ipv6"] is expected_ipv6, (path, profile["ipv6"], expected_ipv6)
     assert profile["dns"]["ipv6"] is expected_ipv6, (path, profile["dns"]["ipv6"], expected_ipv6)
-    ipv6_guard_rules = (
+    ipv6_guard_pre = (
         "IP-CIDR6,::1/128,DIRECT,no-resolve",
         "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
         "IP-CIDR6,fd00::/8,DIRECT,no-resolve",
         "IP-CIDR6,ff00::/8,DIRECT,no-resolve",
-        "IP-CIDR6,::/0,REJECT,no-resolve",
+        "IP-CIDR6,64:ff9b::/96,REJECT,no-resolve",
+        "IP-CIDR6,64:ff9b:1::/48,REJECT,no-resolve",
     )
     if expected_ipv6:
         assert profile["dns"].get("fake-ip-range6") == "2001:2::/64", (path, profile["dns"].get("fake-ip-range6"))
         rules = profile["rules"]
-        indices = [rules.index(r) for r in ipv6_guard_rules]
-        assert indices == sorted(indices), (path, indices)
-        assert indices[-1] < rules.index("RULE-SET,loyal-private,DIRECT"), (path, indices)
+        pre_indices = [rules.index(r) for r in ipv6_guard_pre]
+        assert pre_indices == sorted(pre_indices), (path, pre_indices)
+        assert pre_indices[-1] < rules.index("RULE-SET,loyal-private,DIRECT"), (path, pre_indices)
         if "easytier" in mesh_vpn:
-            assert rules.index("PROCESS-NAME,easytier-core.exe,DIRECT") < indices[0], path
+            assert rules.index("PROCESS-NAME,easytier-core.exe,DIRECT") < pre_indices[0], path
         for dom in intranet_domains:
-            assert rules.index(f"DOMAIN-SUFFIX,{dom},DIRECT") < indices[0], (path, dom)
+            assert rules.index(f"DOMAIN-SUFFIX,{dom},DIRECT") < pre_indices[0], (path, dom)
+        idx_v6_reject = rules.index("IP-CIDR6,::/0,REJECT,no-resolve")
+        if safe_direct:
+            idx_cn = rules.index("GEOIP,CN,DIRECT,no-resolve")
+            assert rules.index("RULE-SET,loyal-private,DIRECT") < idx_cn < idx_v6_reject < rules.index("MATCH,DIRECT"), (path, idx_cn, idx_v6_reject)
+        else:
+            idx_cn = rules.index("RULE-SET,loyal-cncidr,DIRECT,no-resolve")
+            assert idx_cn < idx_v6_reject < rules.index("MATCH,其他"), (path, idx_cn, idx_v6_reject)
     else:
         assert "fake-ip-range6" not in profile["dns"], path
         assert "IP-CIDR6,::/0,REJECT,no-resolve" not in profile["rules"], path
+        assert "IP-CIDR6,64:ff9b::/96,REJECT,no-resolve" not in profile["rules"], path
     check_dns(
         profile, path, chain, safe_direct,
         intranet_domains=intranet_domains, lan_dns=lan_dns,
