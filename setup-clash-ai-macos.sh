@@ -3144,22 +3144,43 @@ download_missing_rulesets() {
     done
 }
 
+# Clash Verge 退出时会把内存里的 profiles 写回磁盘；若它启动时没读进 profiles.yaml，就会写成 items: null，
+# 把订阅列表清空。退出前先留快照，退出后订阅条目变少就恢复，保证后续写入基于脚本刚读到的那份。
+RE_ITEMS_EMPTY='^items:[[:space:]]*(\[\]|null|Null|NULL|~)?[[:space:]]*$'
+profile_item_count() { local n; n=$(grep -c '^- uid:' "$1" 2>/dev/null) || true; printf '%s' "${n:-0}"; }
+restore_profiles_after_quit() {
+    local snap=$1 pf=$VERGE_DIR/profiles.yaml before after
+    [[ -n $snap && -f $snap ]] || return 0
+    before=$(profile_item_count "$snap")
+    after=$(profile_item_count "$pf")
+    if [[ ! -s $pf ]] || (( after < before )); then
+        atomic_write "$pf" < "$snap" || { rm -f "$snap"; die '恢复 profiles.yaml 失败。'; }
+        say "Clash Verge 退出时把 profiles.yaml 写成了不完整的内容（条目 ${before} → ${after}），已恢复退出前的版本。" "$YELLOW"
+    fi
+    rm -f "$snap"
+}
 wait_or_quit_clash() {
     [[ -z $CLASH_DIR ]] && clash_running || return 0
+    local prequit_snap=''
+    if [[ -f $VERGE_DIR/profiles.yaml ]]; then
+        prequit_snap=$(mktemp "$VERGE_DIR/.profiles-prequit.XXXXXX") || die '无法为 profiles.yaml 建立退出前快照。什么都没改。'
+        cat "$VERGE_DIR/profiles.yaml" > "$prequit_snap" || { rm -f "$prequit_snap"; die '无法为 profiles.yaml 建立退出前快照。什么都没改。'; }
+    fi
     if (( RESTART_CLASH )); then
         say '正在退出 Clash Verge…'
-        quit_clash || die "退不出 Clash Verge：请从${TRAY_NAME}手动退出后重新运行。什么都没改。"
+        quit_clash || { rm -f "$prequit_snap"; die "退不出 Clash Verge：请从${TRAY_NAME}手动退出后重新运行。什么都没改。"; }
         REOPEN=1
     else
         while clash_running; do
-            (( YES )) && die "Clash Verge 还在运行：请先从${TRAY_NAME}退出它，或者加 --restart-clash 让脚本来退出。什么都没改。"
-            ask "请从${TRAY_NAME}退出 Clash Verge 然后按回车（输入 q 回车 = 让脚本来退出，改完再帮你打开）" '' || die "Clash Verge 还在运行：请先从${TRAY_NAME}退出它。什么都没改。"
+            (( YES )) && { rm -f "$prequit_snap"; die "Clash Verge 还在运行：请先从${TRAY_NAME}退出它，或者加 --restart-clash 让脚本来退出。什么都没改。"; }
+            ask "请从${TRAY_NAME}退出 Clash Verge 然后按回车（输入 q 回车 = 让脚本来退出，改完再帮你打开）" '' || { rm -f "$prequit_snap"; die "Clash Verge 还在运行：请先从${TRAY_NAME}退出它。什么都没改。"; }
             if [[ $(lower "$REPLY_VAL") == q ]]; then
-                quit_clash || die "退不出 Clash Verge：请从${TRAY_NAME}手动退出后重新运行。什么都没改。"
+                quit_clash || { rm -f "$prequit_snap"; die "退不出 Clash Verge：请从${TRAY_NAME}手动退出后重新运行。什么都没改。"; }
                 REOPEN=1
             fi
         done
     fi
+    restore_profiles_after_quit "$prequit_snap"
 }
 
 write_verge_and_profiles() {
@@ -3207,7 +3228,7 @@ write_verge_and_profiles() {
         local -a item=("- uid: $uid" '  type: local' "  name: $PROFILE_NAME" "  file: $file" "  desc: 由 ${SCRIPT_NAME} 生成" "  updated: $(date +%s)")
         items_at=-1
         for i in "${!LINES[@]}"; do
-            [[ ${LINES[i]} =~ ^items:[[:space:]]*\[\][[:space:]]*$ ]] && LINES[i]='items:'
+            [[ ${LINES[i]} =~ $RE_ITEMS_EMPTY ]] && LINES[i]='items:'
             [[ ${LINES[i]} == 'items:' ]] && { items_at=$i; break; }
         done
         if (( items_at < 0 )); then LINES+=('items:'); items_at=$(( ${#LINES[@]} - 1 )); fi
@@ -3233,7 +3254,7 @@ write_verge_and_profiles() {
     local -a safe_item=("- uid: $safe_uid" '  type: local' "  name: $SAFE_DIRECT_NAME" "  file: $safe_file" "  desc: $safe_desc" "  updated: $(date +%s)")
         items_at=-1
         for i in "${!LINES[@]}"; do
-            [[ ${LINES[i]} =~ ^items:[[:space:]]*\[\][[:space:]]*$ ]] && LINES[i]='items:'
+            [[ ${LINES[i]} =~ $RE_ITEMS_EMPTY ]] && LINES[i]='items:'
             [[ ${LINES[i]} == 'items:' ]] && { items_at=$i; break; }
         done
         if (( items_at < 0 )); then LINES+=('items:'); items_at=$(( ${#LINES[@]} - 1 )); fi

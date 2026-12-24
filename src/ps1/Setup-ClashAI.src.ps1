@@ -2481,6 +2481,11 @@ try {
     }
 
     # 退出（或等待退出）Clash Verge（指定了别的配置目录时，改的不是正在运行的那份，不用等）
+    # Clash Verge 退出时会把内存里的 profiles 写回磁盘；它若没读进 profiles.yaml 就会写成 items: null。先留快照，退出后条目变少就恢复。
+    $prequitProfiles = $null
+    if (-not $ClashDir -and (Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath "$VergeDir\profiles.yaml")) {
+        $prequitProfiles = [System.IO.File]::ReadAllBytes("$VergeDir\profiles.yaml")
+    }
     if (-not $ClashDir -and (Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue)) {
         if ($RestartClash) {
             Say '正在退出 Clash Verge…'
@@ -2495,6 +2500,16 @@ try {
                     $script:ReopenClash = $true
                 }
             }
+        }
+    }
+    if ($null -ne $prequitProfiles) {
+        $pfNow = "$VergeDir\profiles.yaml"
+        $countItems = { param([string]$t) ([regex]::Matches($t, '(?m)^- uid:')).Count }
+        $before = & $countItems ([System.Text.Encoding]::UTF8.GetString($prequitProfiles))
+        $after = if (Test-Path -LiteralPath $pfNow) { & $countItems ([System.IO.File]::ReadAllText($pfNow, [System.Text.Encoding]::UTF8)) } else { -1 }
+        if ($after -lt $before) {
+            [System.IO.File]::WriteAllBytes($pfNow, $prequitProfiles)
+            Say "Clash Verge 退出时把 profiles.yaml 写成了不完整的内容（条目 $before → $after），已恢复退出前的版本。" 'Yellow'
         }
     }
 
@@ -2660,6 +2675,7 @@ try {
     # 组合配置与安全直连：已有就原地更新，没有就新建，并将「组合配置」设为当前配置
     $pPath = "$VergeDir\profiles.yaml"
     $plines = [System.Collections.Generic.List[string]]([System.IO.File]::ReadAllLines($pPath, [System.Text.Encoding]::UTF8))
+    for ($i = 0; $i -lt $plines.Count; $i++) { if ($plines[$i] -match '^items:\s*(\[\]|null|Null|NULL|~)?\s*$') { $plines[$i] = 'items:' } }
     $chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.ToCharArray()
     $allSubs = @(Get-Subscriptions)
     $existing = $allSubs | Where-Object { Test-LocalProfileMarker $_ $ProfileMarker } | Select-Object -First 1
