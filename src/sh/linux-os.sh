@@ -78,6 +78,8 @@ nic_rx_bytes() { cat "/sys/class/net/$1/statistics/rx_bytes" 2>/dev/null || echo
 nic_tx_bytes() { cat "/sys/class/net/$1/statistics/tx_bytes" 2>/dev/null || echo 0; }
 nic_is_up() { [[ $(cat "/sys/class/net/$1/operstate" 2>/dev/null) == up ]]; }
 route_if() { ip -4 route get "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}'; }
+ipv4_gw_of() { ip -4 route show default dev "$1" 2>/dev/null | awk '$1 == "default" && $2 == "via" && $3 ~ /^[0-9.]+$/ { print $3; exit }'; }
+ipv4_subnet_of() { ip -4 route show proto kernel scope link dev "$1" 2>/dev/null | awk '$1 ~ /^[0-9.]+\/[0-9]+$/ { print $1; exit }'; }
 
 verify() {
     VERIFY_OK=0 VERIFY_BAD=0
@@ -125,7 +127,16 @@ verify() {
             v6dns=$(awk '$1 == "nameserver" && $2 ~ /:/ { print $2 }' /etc/resolv.conf 2>/dev/null | grep -vE '^(::1|fdfe:dcba:9876:)' | head -1)
         fi
         if [[ $mode == split && -n $clash_if ]] && ip -6 -o addr show dev "$clash_if" scope global 2>/dev/null | grep -q .; then
-            mark 提醒 '双出口代理网卡 IPv6' "split 模式下纯代理副网卡 ${clash_if} 存在公网 IPv6（可能污染系统 IPv6 选路与 DNS），建议在 NetworkManager 将该连接设为 ipv6.method disabled"
+            local clash_uuid='' clash_v6_tip=''
+            if command -v nmcli >/dev/null 2>&1; then
+                clash_uuid=$(nmcli -g GENERAL.CON-UUID device show "$clash_if" 2>/dev/null)
+            fi
+            if [[ $clash_uuid =~ ^[a-fA-F0-9-]{36}$ ]]; then
+                clash_v6_tip="：sudo nmcli connection modify uuid ${clash_uuid} ipv6.method disabled && sudo nmcli device reapply ${clash_if}"
+            else
+                clash_v6_tip='（在 NetworkManager 将该连接设为 ipv6.method disabled）'
+            fi
+            mark 提醒 '双出口代理网卡 IPv6' "split 模式下纯代理副网卡 ${clash_if} 存在全局 IPv6 地址（含 ULA，可能污染系统 IPv6 选路与 DNS），建议关闭${clash_v6_tip}"
         fi
         if [[ -n $v6dns ]]; then
             if grep -Eq '^  strict-route:[[:space:]]*true([[:space:]]|$)' "$VERGE_DIR/config.yaml" 2>/dev/null; then
@@ -159,6 +170,24 @@ verify() {
         mw=$(route_metric "$def_if"); mf=$(route_metric "$clash_if")
         if [[ -n $mw && -n $mf ]] && (( mw >= mf )); then
             mark 提醒 '双出口网卡跃点数顺序' "${def_if}（${mw}）不小于 ${clash_if}（${mf}），关 TUN 时可能走错出口，重新运行脚本可修复"
+        fi
+        if [[ $mode == split ]]; then
+            local def_gw clash_gw def_sub clash_sub same_net='' clash_con=''
+            def_gw=$(ipv4_gw_of "$def_if"); clash_gw=$(ipv4_gw_of "$clash_if")
+            def_sub=$(ipv4_subnet_of "$def_if"); clash_sub=$(ipv4_subnet_of "$clash_if")
+            if [[ -n $def_gw && -n $clash_gw && $def_gw == "$clash_gw" ]]; then
+                same_net="网关 ${def_gw}"
+            elif [[ -n $def_sub && -n $clash_sub && $def_sub == "$clash_sub" ]]; then
+                same_net="网段 ${def_sub}"
+            fi
+            if [[ -n $same_net ]]; then
+                if command -v nmcli >/dev/null 2>&1; then
+                    clash_con=$(nmcli -g GENERAL.CONNECTION device show "$clash_if" 2>/dev/null)
+                fi
+                mark 失败 '双出口独立网络' "${def_if} 与 ${clash_if} 当前位于同一网络（${same_net}）！split 模式下代理副网卡可能自动连回了受限网络/同一 Wi-Fi${clash_con:+（当前：${clash_con}）}，导致外网节点无法连通。请将 ${clash_if} 切回独立代理出口（如手机热点）并关闭受限 Wi-Fi 的自动连接"
+            elif [[ -n $def_gw && -n $clash_gw ]]; then
+                mark 通过 '双出口独立网络' "${def_if}（网关 ${def_gw}）与 ${clash_if}（网关 ${clash_gw}）处于不同网络"
+            fi
         fi
     fi
     if command -v gsettings >/dev/null 2>&1; then
@@ -430,6 +459,14 @@ configure_active_links() {
         devices=("$(ip -4 route show default | awk 'NR==1 {for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')")
     else
         devices=("$DEFAULT_IF" "$CLASH_IF")
+    fi
+    if [[ $DUAL_EXIT == split && -n $DEFAULT_IF && -n $CLASH_IF ]]; then
+        local dg cg ds cs
+        dg=$(ipv4_gw_of "$DEFAULT_IF"); cg=$(ipv4_gw_of "$CLASH_IF")
+        ds=$(ipv4_subnet_of "$DEFAULT_IF"); cs=$(ipv4_subnet_of "$CLASH_IF")
+        if { [[ -n $dg && -n $cg && $dg == "$cg" ]]; } || { [[ -n $ds && -n $cs && $ds == "$cs" ]]; }; then
+            say "提醒：$DEFAULT_IF 与 $CLASH_IF 当前位于同一网络（网关 ${dg:-未知} / 网段 ${ds:-未知}），split 模式下请将 $CLASH_IF 切到独立代理出口（如手机热点）并关闭受限 Wi-Fi 的自动连接。" "$YELLOW"
+        fi
     fi
     for dev in "${devices[@]}"; do
         if [[ -z $dev || ! -e /sys/class/net/$dev/device ]]; then

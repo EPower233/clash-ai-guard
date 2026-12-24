@@ -1803,6 +1803,17 @@ function Invoke-Verify {
         if ($null -ne $mDef -and $null -ne $mClash -and $mDef -ge $mClash) {
             Mark '提醒' '双出口网卡跃点数顺序' "$defIf（$mDef）不小于 $($de.Clash)（$mClash），关 TUN 时可能走错出口，重新运行脚本可修复"
         }
+        if ($de.Mode -eq 'split' -and $de.Clash) {
+            $defGw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias $defIf -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Select-Object -First 1).NextHop
+            $clashGw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias $de.Clash -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Select-Object -First 1).NextHop
+            if ($defGw -and $clashGw) {
+                if ($defGw -eq $clashGw) {
+                    Mark '失败' '双出口独立网络' "$defIf 与 $($de.Clash) 当前位于同一网关（$defGw）！split 模式下代理副网卡可能自动连回了同一受限网络，请将其切回独立代理出口（如手机热点）并取消受限 Wi-Fi 自动连接"
+                } else {
+                    Mark '通过' '双出口独立网络' "$defIf（网关 $defGw）与 $($de.Clash)（网关 $clashGw）处于不同网络"
+                }
+            }
+        }
     }
     $ieProxy = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
     if ($ieProxy -and $ieProxy.ProxyEnable -eq 1) {

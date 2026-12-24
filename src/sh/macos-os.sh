@@ -175,6 +175,18 @@ verify() {
         if [[ $ord_res == bad ]]; then
             mark 提醒 '双出口网络服务顺序' "${def_if} 未排在 ${clash_if} 之前，关 TUN 时可能走错出口，重新运行脚本可修复"
         fi
+        if [[ $mode == split ]]; then
+            local def_gw clash_gw
+            def_gw=$(netstat -rn -f inet 2>/dev/null | awk -v i="$def_if" '$1 == "default" && $4 == i && $2 ~ /^[0-9.]+$/ { print $2; exit }')
+            clash_gw=$(netstat -rn -f inet 2>/dev/null | awk -v i="$clash_if" '$1 == "default" && $4 == i && $2 ~ /^[0-9.]+$/ { print $2; exit }')
+            if [[ -n $def_gw && -n $clash_gw ]]; then
+                if [[ $def_gw == "$clash_gw" ]]; then
+                    mark 失败 '双出口独立网络' "${def_if} 与 ${clash_if} 当前位于同一网关（${def_gw}）！split 模式下代理副网卡可能连回了同一受限网络，请将其切回独立代理出口（如手机热点）并关闭受限 Wi-Fi 的自动连接"
+                else
+                    mark 通过 '双出口独立网络' "${def_if}（网关 ${def_gw}）与 ${clash_if}（网关 ${clash_gw}）处于不同网络"
+                fi
+            fi
+        fi
     fi
     if scutil --proxy 2>/dev/null | awk '/HTTPEnable : 1|HTTPSEnable : 1|SOCKSEnable : 1/{f=1} END{exit !f}'; then
         mark 提醒 'macOS 系统代理残留' '系统网络设置里仍开着 HTTP/HTTPS/SOCKS 代理，纯 TUN 模式下建议关掉，防残留旧端口断网'
