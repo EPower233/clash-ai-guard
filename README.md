@@ -77,7 +77,7 @@ flowchart LR
 | 启动时问的 | 默认 | 参数（Windows / macOS、Linux） |
 | --- | --- | --- |
 | 用哪些订阅（序号或名字，逗号分开） | 全部 | `-Subscriptions` / `--subscriptions` |
-| 每个订阅的 AI 节点关键词，区分大小写，如 `GPT`、`新加坡\|台湾` | 按地区关键词筛选 | `-AiKeywords` / `--ai-keywords`，按订阅顺序用分号隔开 |
+| 每个订阅的 AI 节点关键词，区分大小写，如 `GPT`、`新加坡\|台湾`；传 `chain-only` 彻底不纳机场节点、跳过正则筛选，仅用链式独享落地 | 按地区关键词筛选 | `-AiKeywords` / `--ai-keywords`，按订阅顺序用分号隔开（或单填 `chain-only`） |
 | 时区 | 新加坡 | `-TimeZone 'Singapore Standard Time'` / `--timezone Asia/Singapore` |
 | 是否生成广告拦截组、规则及 `loyal-reject` 列表 | off | `-AdBlock on` / `--adblock on` 开启 |
 | 双出口 | no | `-DualExit no\|all\|split` / `--dual-exit`，见[双出口](#双出口可选) |
@@ -91,7 +91,8 @@ flowchart LR
 - `-Ipv6Mode off|guard` / `--ipv6-mode off|guard`：IPv6 策略。默认 `off`（关闭物理网卡 IPv6 并设顶层 `ipv6: false`）；选 `guard` 时保留主直连物理网卡 IPv6（适合配合 `-MeshVpn easytier` 等利用宿主机公网 IPv6 进行 P2P 直连打洞；双出口 `split` 模式下会自动关闭纯代理副网卡的 IPv6，避免热点 IPv6 与 RDNSS DNS 污染直连路径），在 `config.yaml` 与桌面配置启用顶层 `ipv6: true` 与 `tcp-concurrent: true` 让 TUN 接管 `::/0`、配置 RFC 5180 公网测试段 Fake-IPv6 池（`dns.ipv6: true` + `fake-ip-range6: 2001:2::/64`，避免浏览器 LNA/PNA 拦图与 Windows `strict-route` 空 AAAA 回退卡顿；Windows 下同时自动将 `2001:2::/64` 前缀优先级设为 `10 < IPv4 35`，保持全系统默认 IPv4 优先），并在规则中前置放行回环/链路本地/`fd00::/8` 且抢在 `loyal-lancidr` 之前阻断 NAT64（`64:ff9b::/96`），而在国内 IPv6 直连（组合配置 `loyal-cncidr`、安全直连 `GEOIP,CN`，避免微信等国内 CDN IPv6 字面量卡死）之后注入 `IP-CIDR6,::/0,REJECT,no-resolve` 兜底拦截未白名单的境外裸公网 IPv6（Linux 下同步对主连接设 `ipv6.ignore-auto-dns yes`）。导出手机端时自动剥离桌面 IPv6 守卫块与 `fake-ip-range6` 并恢复 `ipv6: false` 与 `dns.ipv6: false`。注意：Mihomo 启动时若宿主机尚未拿到公网 IPv6，会跳过 TUN IPv6 路由；后续接入带 IPv6 的网络后需重载一次配置并运行 `-Verify` / `--verify` 确认接管。
 - `-SafeDirectScope all|claude-only` / `--safe-direct-scope all|claude-only`：设置「安全直连」的拒绝范围。默认 `all`（拦截 Google 全系 + 全系 AI + Claude / Persona）；选 `claude-only` 时仅在规则与 DNS 层死锁 Claude / Anthropic / Persona（`GLOBAL` 仍为 `REJECT`），适合具备校园/科研网络直连 Google Scholar 或 GitHub 的环境。
 - `-GameAccel` / `--game-accel` 用于排查网游加速器兼容问题。它启用「游戏防串流」组并关闭 TUN 的 `strict-route`，会减弱路由隔离，尤其要复查多网卡 DNS。日常使用建议保留严格路由。
-- `-UpdateNodes` / `--update-nodes`：在 Clash Verge 更新机场订阅后，原地刷新「组合配置」里的内联节点（不需要管理员 / `sudo`，也不用重答问题）。
+- `-UpdateNodes` / `--update-nodes`：在 Clash Verge 更新机场订阅后，原地刷新「组合配置」里的内联节点（不需要管理员 / `sudo`，也不用重答问题）；若节点无变化则自动跳过，且仅保留最近 5 份节点同步备份（`setup-backup-nodes-*`）。
+- `--auto-sync on|off|status`（仅 Linux）：安装 / 卸载 / 查看 `systemd --user` 路径监听单元（`clash-ai-auto-sync.path` + `.service`，不需要 `sudo`）。只监听「组合配置」引用的原始订阅文件（绝不监听组合配置自身，杜绝循环触发），并将脚本副本安装到 `~/.local/share/clash-ai-guard/setup-clash-ai.sh`（不依赖 U 盘或外置备份盘挂载）。每当 Clash Verge 自动或手动更新机场订阅，后台自动防抖 2 秒并加锁执行 `--update-nodes`（通过 `verge-mihomo -t` 校验才原子替换，绝不强杀或重启 Clash Verge 以防 TUN 断流泄露，变动时发桌面通知提醒在订阅页点击激活）。可单独运行，也可附加在完整安装命令中。
 - `-Yes` / `--yes`：执行前不再确认。
 - `-SkipSystem` / `--skip-system`：只改 Clash，不动时区和网卡。
 - `-ClashDir` / `--clash-dir` 指定配置目录，自动跳过系统设置和客户端重启。修改便携版的在用配置前请先退出客户端，完成后手动重新打开。验证通过本机命名管道或 Unix socket 读取内核状态，不发送控制器密钥。仅配置 TCP 控制器或找不到对应本地接口时，运行状态可能无法确认。
@@ -286,7 +287,7 @@ bash setup-clash-ai.sh --export-mobile ~/mobile-export
 | 情况 | 怎么办 |
 | --- | --- |
 | 关闭 TUN 后，AI 可能直连 | 保持规则模式与 TUN 开启。暂停代理时切换到「安全直连」并核对该版本的拒绝范围 |
-| 机场更新了节点列表，「组合配置」里还是旧节点 | 先在 Clash Verge「订阅」页更新订阅，再运行脚本加 `-UpdateNodes`（Windows）或 `--update-nodes`（macOS / Linux）同步；若删除并重新导入过订阅（底层文件名已变），不带该参数完整重跑一次脚本即可 |
+| 机场更新了节点列表，「组合配置」里还是旧节点 | 先在 Clash Verge「订阅」页更新订阅，再运行脚本加 `-UpdateNodes`（Windows）或 `--update-nodes`（macOS / Linux）同步（Linux 还可运行 `--auto-sync on` 开启 `systemd --user` 自动监听同步）；若删除并重新导入过订阅（底层文件名已变），不带该参数完整重跑一次脚本即可 |
 | 换了 Wi-Fi、手机热点或 USB 网络共享 | 检查活动网卡和 IPv6。Linux 新连接不会由本版安装器自动处理。网卡名或活动 UUID 变化时重新核对绑定 |
 | 机场改名或移除节点 | 核对实际策略组选择，必要时手动选回 `REJECT`，同步节点并检查筛选规则 |
 | 更换 AI 节点 | 核实所选节点及相关 DNS、验证服务的策略链是否符合预期 |

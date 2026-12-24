@@ -5,6 +5,7 @@
 # 用法（用普通用户运行，不要加 sudo；需要 root 的步骤脚本会自己调用 sudo）：
 #   bash setup-clash-ai.sh                交互式配置：启动时逐项选择
 #   bash setup-clash-ai.sh --update-nodes Clash Verge 更新订阅后，原地刷新「组合配置」里的内联节点（不需要 sudo）
+#   bash setup-clash-ai.sh --auto-sync on|off|status 开启/关闭/查看 systemd --user 订阅自动同步（无需 sudo，监听原始订阅文件变更后自动执行 --update-nodes）
 #   bash setup-clash-ai.sh --export-mobile ./mobile 从已有「组合配置」导出手机端 Clash Mi 与 Shadowrocket 配置（不需要 sudo）
 #   bash setup-clash-ai.sh --dry-run      预览配置和候选节点，不安装配置。与 --update-nodes 互斥。若另加 --export-mobile 仍会导出文件
 #   bash setup-clash-ai.sh --verify       默认离线检查本机状态，不实测 AI 出口或拦截效果

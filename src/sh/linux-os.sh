@@ -174,6 +174,7 @@ verify() {
     check_chromium_browser Brave "${XDG_CONFIG_HOME:-$HOME/.config}/BraveSoftware/Brave-Browser/Local State" brave
     check_gecko_browser Firefox "$HOME/.mozilla/firefox" "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"
     check_gecko_browser 'Zen Browser' "${XDG_CONFIG_HOME:-$HOME/.config}/zen" "$HOME/.zen" "$HOME/.var/app/app.zen_browser.zen/.zen" "$HOME/.var/app/io.github.zen_browser.zen/.zen"
+    verify_auto_sync_unit
     say ''
     say "本地检查通过 $VERIFY_OK 项，失败 $VERIFY_BAD 项。实际拦截、DNS 和出口路径尚未验证。" "$( (( VERIFY_BAD )) && echo "$RED" || echo "$GREEN")"
     (( VERIFY_BAD == 0 ))
@@ -181,6 +182,210 @@ verify() {
 
 NTP_DROPIN=/etc/systemd/timesyncd.conf.d/50-clash-ai.conf
 NTP_SET=0
+
+systemd_escape_path() {
+    local p=$1
+    [[ $p != *$'\n'* && $p != *$'\r'* ]] || die '路径包含换行符，无法写入 systemd 单元。'
+    printf '%s' "${p//%/%%}"
+}
+
+systemd_quote_arg() {
+    local s=$1
+    [[ $s != *$'\n'* && $s != *$'\r'* ]] || die '参数包含换行符，无法写入 systemd 单元。'
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//%/%%}
+    printf '"%s"' "$s"
+}
+
+find_combined_profile_sources() {
+    AUTO_SYNC_SOURCES=()
+    AUTO_SYNC_COMBINED_FILE=''
+    read_subscriptions
+    local i existing=-1 first prof_path src dup s
+    for i in "${!SUB_UID[@]}"; do
+        [[ ${SUB_TYPE[i]} == local && -n ${SUB_FILE[i]} && -f $VERGE_DIR/profiles/${SUB_FILE[i]} ]] || continue
+        first=''; IFS= read -r first < "$VERGE_DIR/profiles/${SUB_FILE[i]}" || true
+        first=${first#$'\xef\xbb\xbf'}
+        if [[ $first == "$PROFILE_MARKER"* ]]; then existing=$i; break; fi
+    done
+    (( existing >= 0 )) || return 1
+    AUTO_SYNC_COMBINED_FILE=${SUB_FILE[existing]}
+    prof_path=$VERGE_DIR/profiles/$AUTO_SYNC_COMBINED_FILE
+    while IFS= read -r src; do
+        src=$(trim "${src%$'\r'}")
+        [[ -n $src && $src != */* && $src != *\\* && $src != . && $src != .. ]] || continue
+        [[ -f $VERGE_DIR/profiles/$src && ! -L $VERGE_DIR/profiles/$src ]] || continue
+        dup=0
+        for s in "${AUTO_SYNC_SOURCES[@]}"; do [[ $s == "$src" ]] && { dup=1; break; }; done
+        (( dup )) || AUTO_SYNC_SOURCES+=("$src")
+    done < <(sed -n 's/^    # setup-clash-ai source-file:[[:space:]]*//p' "$prof_path" 2>/dev/null)
+    (( ${#AUTO_SYNC_SOURCES[@]} > 0 ))
+}
+
+verify_auto_sync_unit() {
+    local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    local path_unit="$unit_dir/clash-ai-auto-sync.path"
+    local svc_unit="$unit_dir/clash-ai-auto-sync.service"
+    [[ -f $path_unit || -f $svc_unit ]] || return 0
+    if [[ ! -f $path_unit || ! -f $svc_unit ]]; then
+        mark 提醒 '订阅自动同步（systemd）' '单元文件不完整，请运行 --auto-sync on 重新安装'
+        return 0
+    fi
+    if ! find_combined_profile_sources; then
+        mark 提醒 '订阅自动同步（systemd）' '未能从当前组合配置读取订阅源文件，请先完整运行一次脚本再执行 --auto-sync on'
+        return 0
+    fi
+    local sf expected missing=0
+    for sf in "${AUTO_SYNC_SOURCES[@]}"; do
+        expected="PathChanged=$(systemd_escape_path "$VERGE_DIR/profiles/$sf")"
+        grep -Fqx "$expected" "$path_unit" 2>/dev/null || missing=$(( missing + 1 ))
+    done
+    if (( missing > 0 )); then
+        mark 提醒 '订阅自动同步（systemd）' "有 ${missing} 个订阅源文件未在监听列表中（可能重建或新增了订阅），请运行 --auto-sync on 刷新"
+        return 0
+    fi
+    if [[ -z $CLASH_DIR ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        if systemctl --user is-active --quiet clash-ai-auto-sync.path 2>/dev/null; then
+            mark 通过 '订阅自动同步（systemd）' "clash-ai-auto-sync.path 运行中，监听 ${#AUTO_SYNC_SOURCES[@]} 个订阅文件（仅同步节点、不重启 Clash）"
+        else
+            mark 提醒 '订阅自动同步（systemd）' '单元已安装但未启动，请运行 systemctl --user enable --now clash-ai-auto-sync.path'
+        fi
+    else
+        mark 通过 '订阅自动同步（systemd）' "单元文件已就绪（监听 ${#AUTO_SYNC_SOURCES[@]} 个订阅文件，桌面登录后由 systemd --user 自动拉起）"
+    fi
+}
+
+manage_auto_sync() {
+    local action=$1
+    local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    local path_unit="$unit_dir/clash-ai-auto-sync.path"
+    local svc_unit="$unit_dir/clash-ai-auto-sync.service"
+    local wants_dir="$unit_dir/default.target.wants"
+    local wants_link="$wants_dir/clash-ai-auto-sync.path"
+    local script_dir="${XDG_DATA_HOME:-$HOME/.local/share}/clash-ai-guard"
+    local local_script="$script_dir/setup-clash-ai.sh"
+
+    case $action in
+        on)
+            find_combined_profile_sources || die '还没有生成过「组合配置」或未找到内联订阅源文件：请先完整运行一次脚本。'
+            local self_src=$0 src_real='' dst_real=''
+            if [[ $self_src != /* ]]; then self_src=$PWD/$self_src; fi
+            if [[ -f $self_src && -r $self_src ]] && grep -q 'PROFILE_MARKER=' "$self_src" 2>/dev/null; then
+                self_src=$(cd "$(dirname "$self_src")" && printf '%s/%s' "$(pwd -P)" "$(basename "$self_src")")
+            else
+                die '无法定位 setup-clash-ai.sh 源文件以安装本地副本：请先将脚本保存到本地文件后再运行 --auto-sync on。'
+            fi
+            [[ ! -L $script_dir && ! -L $local_script && ! -L $unit_dir && ! -L $path_unit && ! -L $svc_unit ]] ||
+                die '检测到自动同步目标目录或单元文件为符号链接，已停止。'
+            mkdir -p "$script_dir" "$unit_dir" || die '创建自动同步目录失败。'
+            src_real=$(readlink -f "$self_src" 2>/dev/null || printf '%s' "$self_src")
+            dst_real=$(readlink -f "$local_script" 2>/dev/null || printf '%s' "$local_script")
+            if [[ $src_real != "$dst_real" ]]; then
+                atomic_write "$local_script" < "$self_src" || die "复制本地脚本到 $local_script 失败。"
+            fi
+            chmod 700 "$local_script" || die "设置 $local_script 权限失败。"
+
+            local sf path_lines='' exec_line
+            for sf in "${AUTO_SYNC_SOURCES[@]}"; do
+                path_lines="${path_lines}PathChanged=$(systemd_escape_path "$VERGE_DIR/profiles/$sf")"$'\n'
+            done
+            exec_line="/usr/bin/env bash $(systemd_quote_arg "$local_script") --from-auto-sync"
+            [[ -n $CLASH_DIR ]] && exec_line="${exec_line} --clash-dir $(systemd_quote_arg "$VERGE_DIR")"
+            [[ -n $MIHOMO ]] && exec_line="${exec_line} --mihomo $(systemd_quote_arg "$MIHOMO")"
+
+            {
+                printf '# 由 setup-clash-ai.sh --auto-sync on 生成：仅监听组合配置引用的原始订阅文件（绝不监听组合配置自身，杜绝循环触发）\n'
+                printf '[Unit]\n'
+                printf 'Description=Watch Clash Verge subscription files for clash-ai-guard auto-sync\n\n'
+                printf '[Path]\n'
+                printf '%s' "$path_lines"
+                printf 'Unit=clash-ai-auto-sync.service\n\n'
+                printf '[Install]\n'
+                printf 'WantedBy=default.target\n'
+            } | atomic_write "$path_unit" || die "写入 $path_unit 失败。"
+            chmod 600 "$path_unit" 2>/dev/null || true
+
+            {
+                printf '# 由 setup-clash-ai.sh --auto-sync on 生成：机场订阅更新后自动运行 --update-nodes（无变更跳过、校验失败不改动、不重启 Clash）\n'
+                printf '[Unit]\n'
+                printf 'Description=Sync updated Clash Verge subscriptions into clash-ai-guard combined profile\n\n'
+                printf '[Service]\n'
+                printf 'Type=oneshot\n'
+                printf 'Nice=10\n'
+                printf 'ExecStart=%s\n' "$exec_line"
+            } | atomic_write "$svc_unit" || die "写入 $svc_unit 失败。"
+            chmod 600 "$svc_unit" 2>/dev/null || true
+
+            if [[ -z $CLASH_DIR ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+                if systemctl --user enable --now clash-ai-auto-sync.path >/dev/null 2>&1 &&
+                   systemctl --user restart clash-ai-auto-sync.path >/dev/null 2>&1; then
+                    say "已启用订阅自动同步（systemd --user）：监听 ${#AUTO_SYNC_SOURCES[@]} 个订阅文件 -> 自动同步到「组合配置」（本地副本：$local_script）。" "$GREEN"
+                    say '  查看状态：systemctl --user status clash-ai-auto-sync.path；查看日志：journalctl --user -u clash-ai-auto-sync -n 20'
+                else
+                    [[ ! -L $wants_dir ]] && mkdir -p "$wants_dir" && ln -sf ../clash-ai-auto-sync.path "$wants_link"
+                    say "已写入 systemd 用户单元，但未能即时启动；请手动执行：systemctl --user daemon-reload && systemctl --user enable --now clash-ai-auto-sync.path" "$YELLOW"
+                fi
+            else
+                [[ ! -L $wants_dir ]] && mkdir -p "$wants_dir" && ln -sf ../clash-ai-auto-sync.path "$wants_link"
+                if [[ -n $CLASH_DIR ]]; then
+                    say "已按 --clash-dir 隔离模式写入 systemd 用户单元到 $unit_dir（未调用宿主 systemctl --user；监听 ${#AUTO_SYNC_SOURCES[@]} 个订阅文件）。" "$GREEN"
+                else
+                    say "已写入并预启用 systemd 用户单元（$path_unit，监听 ${#AUTO_SYNC_SOURCES[@]} 个订阅文件）；桌面登录或用户总线就绪后将自动生效，也可手动执行：systemctl --user daemon-reload && systemctl --user enable --now clash-ai-auto-sync.path" "$GREEN"
+                fi
+            fi
+            return 0
+            ;;
+        off)
+            if [[ -z $CLASH_DIR ]] && command -v systemctl >/dev/null 2>&1; then
+                systemctl --user disable --now clash-ai-auto-sync.path clash-ai-auto-sync.service >/dev/null 2>&1 || true
+            fi
+            rm -f "$wants_link" "$path_unit" "$svc_unit" "$local_script"
+            rmdir "$script_dir" 2>/dev/null || true
+            if [[ -z $CLASH_DIR ]] && command -v systemctl >/dev/null 2>&1; then
+                systemctl --user daemon-reload >/dev/null 2>&1 || true
+            fi
+            say '已停用并清理订阅自动同步（clash-ai-auto-sync.path / .service 及本地副本）。' "$GREEN"
+            return 0
+            ;;
+        status)
+            if [[ ! -f $path_unit || ! -f $svc_unit ]]; then
+                say '订阅自动同步（systemd --user）：未安装。运行 --auto-sync on 即可开启。' "$YELLOW"
+                return 1
+            fi
+            say '=== 订阅自动同步状态（systemd --user）===' "$CYAN"
+            say "  监听单元：$path_unit"
+            say "  服务单元：$svc_unit"
+            say "  本地脚本：$local_script$( [[ -x $local_script ]] && echo '（存在且可执行）' || echo '（缺失或不可执行！）' )"
+            local line
+            while IFS= read -r line; do
+                say "  监听文件：${line#PathChanged=}"
+            done < <(grep '^PathChanged=' "$path_unit" 2>/dev/null || true)
+            local ok_status=0
+            if [[ ! -x $local_script ]]; then ok_status=1; fi
+            if find_combined_profile_sources; then
+                local sf expected
+                for sf in "${AUTO_SYNC_SOURCES[@]}"; do
+                    expected="PathChanged=$(systemd_escape_path "$VERGE_DIR/profiles/$sf")"
+                    if ! grep -Fqx "$expected" "$path_unit" 2>/dev/null; then
+                        say "  [警告] 组合配置引用的 ${sf} 不在监听列表中，请运行 --auto-sync on 刷新。" "$YELLOW"
+                        ok_status=1
+                    fi
+                done
+            fi
+            if [[ -z $CLASH_DIR ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+                local act ts
+                act=$(systemctl --user is-active clash-ai-auto-sync.path 2>/dev/null || true)
+                ts=$(systemctl --user show -p ExecMainStartTimestamp --value clash-ai-auto-sync.service 2>/dev/null || true)
+                say "  运行状态：${act:-unknown}$( [[ -n $ts ]] && printf '（最近触发：%s）' "$ts" )"
+                [[ $act == active ]] || ok_status=1
+            else
+                say "  运行状态：当前环境未连上 systemd --user 总线（预启用链接：$( [[ -L $wants_link ]] && echo 存在 || echo 无 )）"
+            fi
+            return "$ok_status"
+            ;;
+    esac
+}
 
 set_timezone() {
     [[ $TIMEZONE == skip ]] && return 0
@@ -373,6 +578,11 @@ main() {
     if [[ $SAFE_DIRECT_SCOPE == claude-only ]]; then
         say '  安全直连范围：claude-only（仅拒绝 Claude / Anthropic / Persona，放行 Google 与其他直连）'
     fi
+    if [[ $AUTO_SYNC == on ]]; then
+        say '  订阅自动同步：开启（安装 systemd --user 路径监听，机场订阅更新后自动运行 --update-nodes）'
+    elif [[ $AUTO_SYNC == off ]]; then
+        say '  订阅自动同步：关闭（移除已有 clash-ai-auto-sync systemd --user 单元）'
+    fi
     if (( SKIP_SYSTEM )); then say '  系统设置：按 --skip-system 不动'
     elif [[ $IPV6_MODE == guard ]]; then say '  系统设置：设时区与对时，保留活动连接 IPv6 并关闭其自动 IPv6 DNS（guard 模式由 TUN 兜底拦截），双出口调整跃点数'
     else say '  系统设置：设时区与对时，仅关闭当前默认出口或选中双出口活动档案的 IPv6，双出口调整跃点数'; fi
@@ -428,6 +638,14 @@ main() {
     save_lines "$VERGE_DIR/config.yaml" || die '写 config.yaml 失败。'
 
     write_verge_and_profiles "$BACKUP_DIR"
+
+    if [[ $AUTO_SYNC == on ]]; then
+        manage_auto_sync on
+    elif [[ $AUTO_SYNC == off ]]; then
+        manage_auto_sync off
+    elif [[ -z $AUTO_SYNC && -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/clash-ai-auto-sync.path" ]]; then
+        manage_auto_sync on
+    fi
 
     ip -o -4 addr show 2>/dev/null | grep -q ' 198\.18\.0\.1/' && tun_on=1
     print_finish_steps "$tun_on"

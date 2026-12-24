@@ -55,8 +55,8 @@ NTP_SERVER=ntp.aliyun.com
 
 # ───────────── 参数 ─────────────
 umask 077
-DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
-SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT=''
+DRY_RUN=0 VERIFY=0 UPDATE_NODES=0 FROM_AUTO_SYNC=0 SKIP_SYSTEM=0 YES=0 RESTART_CLASH=0 GAME_ACCEL=0
+SUBSCRIPTIONS='' AI_KEYWORDS='' TIMEZONE='' ADBLOCK='' DUAL_EXIT='' AUTO_SYNC=''
 DEFAULT_IF='' CLASH_IF='' LAN_DNS='' INTRANET_DOMAINS='' CLASH_DIR='' MIHOMO=''
 MESH_VPN='' MESH_CIDRS='' MESH_DOMAINS=''
 INTRANET_LIST=() MESH_VPN_LIST=() MESH_CIDR_LIST=() MESH_DOMAIN_LIST=()
@@ -72,12 +72,13 @@ while (( $# )); do
         --dry-run) DRY_RUN=1 FULL_SETUP_SET=1 ;;
         --verify) VERIFY=1 ;;
         --update-nodes) UPDATE_NODES=1 ;;
+        --from-auto-sync) FROM_AUTO_SYNC=1 UPDATE_NODES=1 ;;
         --skip-system) SKIP_SYSTEM=1 FULL_SETUP_SET=1 ;;
         --game-accel) GAME_ACCEL=1 FULL_SETUP_SET=1 ;;
         --restart-clash) RESTART_CLASH=1 FULL_SETUP_SET=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--mesh-vpn|--mesh-cidrs|--mesh-domains|--ipv6-mode|--safe-direct-scope|--chain-nodes|--claude-group|--export-mobile|--clash-dir|--mihomo)
+        --subscriptions|--ai-keywords|--timezone|--adblock|--dual-exit|--default-if|--wired|--clash-if|--wifi|--lan-dns|--gateway|--intranet-domains|--mesh-vpn|--mesh-cidrs|--mesh-domains|--ipv6-mode|--safe-direct-scope|--chain-nodes|--claude-group|--export-mobile|--auto-sync|--clash-dir|--mihomo)
             if (( ! has_val )); then
                 (( $# >= 2 )) || { echo "参数 $opt 后面要跟一个值" >&2; exit 2; }
                 val=$2; shift
@@ -100,6 +101,7 @@ while (( $# )); do
                 --chain-nodes) CHAIN_NODES=$val CHAIN_NODES_SET=1 FULL_SETUP_SET=1 ;;
                 --claude-group) CLAUDE_GROUP=$val FULL_SETUP_SET=1 ;;
                 --export-mobile) EXPORT_MOBILE=$val ;;
+                --auto-sync) AUTO_SYNC=$val ;;
                 --clash-dir) CLASH_DIR=$val ;;
                 --mihomo) MIHOMO=$val ;;
             esac ;;
@@ -108,6 +110,9 @@ while (( $# )); do
     shift
 done
 if (( DRY_RUN && UPDATE_NODES )); then echo '--dry-run 与 --update-nodes 不能同时使用' >&2; exit 2; fi
+if (( VERIFY )) && [[ -n $AUTO_SYNC ]]; then echo '--verify 与 --auto-sync 不能同时使用' >&2; exit 2; fi
+if (( UPDATE_NODES )) && [[ -n $AUTO_SYNC ]]; then echo '--update-nodes 与 --auto-sync 不能同时使用' >&2; exit 2; fi
+[[ -z $AUTO_SYNC || $AUTO_SYNC == on || $AUTO_SYNC == off || $AUTO_SYNC == status ]] || { echo '--auto-sync 只能是 on、off 或 status' >&2; exit 2; }
 [[ -z $ADBLOCK || $ADBLOCK == on || $ADBLOCK == off ]] || { echo '--adblock 只能是 on 或 off' >&2; exit 2; }
 [[ -z $DUAL_EXIT || $DUAL_EXIT =~ ^(no|all|split|yes)$ ]] || { echo '--dual-exit 只能是 no、all 或 split' >&2; exit 2; }
 [[ $CLAUDE_GROUP =~ ^(auto|on|off)$ ]] || { echo '--claude-group 只能是 auto、on 或 off' >&2; exit 2; }
@@ -581,8 +586,29 @@ ask_and_resolve_chain_nodes() {
     fi
 }
 
+notify_auto_sync() {
+    (( FROM_AUTO_SYNC )) && [[ $OS_KIND == linux ]] && command -v notify-send >/dev/null 2>&1 || return 0
+    notify-send -a 'Clash AI Guard' -u "$1" "$2" "$3" >/dev/null 2>&1 || true
+}
+
 # 原地刷新已有「组合配置」中的内联订阅节点（不需要 sudo，也不用重答问题）
 update_nodes() (
+    local debounce lock_file
+    if (( FROM_AUTO_SYNC )); then
+        debounce=${CLASH_AI_SYNC_DEBOUNCE:-2}
+        [[ $debounce =~ ^[0-9]+$ ]] || debounce=2
+        (( debounce > 0 )) && sleep "$debounce"
+    fi
+    if command -v flock >/dev/null 2>&1; then
+        if [[ -n ${XDG_RUNTIME_DIR:-} && -d $XDG_RUNTIME_DIR && -w $XDG_RUNTIME_DIR ]]; then
+            lock_file=$XDG_RUNTIME_DIR/clash-ai-update-nodes.lock
+        else
+            lock_file=$VERGE_DIR/.update-nodes.lock
+        fi
+        if [[ ! -L $lock_file ]]; then
+            exec 9>"$lock_file" && flock -w 30 9 || die '等待其他节点同步任务超时。'
+        fi
+    fi
     read_subscriptions
     local i existing=-1 first prof_path l cur_src='' in_payload=0 count=0 pl mihomo check out
     local re_src='^    # setup-clash-ai source-file:[[:space:]]*([^[:space:]]+)'
@@ -606,7 +632,10 @@ update_nodes() (
             out_lines+=("$l")
         elif [[ -n $cur_src && $l == '    payload:' ]]; then
             pl=$(proxies_payload "$cur_src")
-            [[ -n $pl ]] || die "订阅文件 $cur_src 不存在或没有节点：请先在 Clash Verge 订阅页更新订阅；若已删除或重新导入过订阅（底层文件名已变），请不带 --update-nodes 重新运行一次脚本。"
+            if [[ -z $pl ]]; then
+                notify_auto_sync normal 'Clash AI Guard：节点自动同步跳过' "订阅文件 ${cur_src} 缺失或没有可用节点，原组合配置未改动。"
+                die "订阅文件 $cur_src 不存在或没有节点：请先在 Clash Verge 订阅页更新订阅；若已删除或重新导入过订阅（底层文件名已变），请不带 --update-nodes 重新运行一次脚本。"
+            fi
             out_lines+=('    payload:' "$pl")
             cur_src='' in_payload=1 count=$(( count + 1 ))
         else
@@ -619,18 +648,34 @@ update_nodes() (
     check=$(mktemp "$prof_path.tmp.XXXXXX") || die '建不了临时文件。'
     trap 'rm -f "$check"' EXIT
     printf '%s\n' "${out_lines[@]}" > "$check" || die '写入临时配置失败。'
-    check_payloads "$check" || die '订阅内容无法核对，未改动原文件。'
+    if cmp -s "$check" "$prof_path"; then
+        say "「组合配置」（${SUB_FILE[existing]}）中的节点已是最新，无需更新。" "$GREEN"
+        return 0
+    fi
+    if ! check_payloads "$check"; then
+        notify_auto_sync normal 'Clash AI Guard：节点自动同步未通过校验' '订阅内容无法核对，原组合配置未改动。'
+        die '订阅内容无法核对，未改动原文件。'
+    fi
     mihomo=$(find_mihomo)
     if [[ -n $mihomo ]]; then
-        out=$("$mihomo" -t -d "$VERGE_DIR" -f "$check" 2>&1) &&
-            [[ $out == *'test is successful'* ]] || die '刷新节点后内核检查未通过，未改动原文件。'
+        if ! out=$("$mihomo" -t -d "$VERGE_DIR" -f "$check" 2>&1) || [[ $out != *'test is successful'* ]]; then
+            notify_auto_sync normal 'Clash AI Guard：节点自动同步未通过内核检查' '新节点未通过 verge-mihomo 语法检查，原组合配置未改动。'
+            die '刷新节点后内核检查未通过，未改动原文件。'
+        fi
     fi
-    local backup
-    backup=$(mktemp -d "$VERGE_DIR/setup-backup-$(date +%Y%m%d-%H%M%S).XXXXXX") &&
+    local backup kept=0 old_b
+    backup=$(mktemp -d "$VERGE_DIR/setup-backup-nodes-$(date +%Y%m%d-%H%M%S).XXXXXX") &&
         mkdir "$backup/profiles" && cp "$prof_path" "$backup/profiles/" || die '备份失败，未改动原文件。'
+    chmod 600 "$check" 2>/dev/null || true
     mv -f "$check" "$prof_path" || die '替换组合配置失败。'
-    say "原配置已备份到 $backup/profiles"
+    while IFS= read -r old_b; do
+        [[ -n $old_b && -d $old_b && ! -L $old_b ]] || continue
+        kept=$(( kept + 1 ))
+        if (( kept > 5 )); then rm -rf "$old_b" 2>/dev/null || true; fi
+    done < <(ls -1dt "$VERGE_DIR"/setup-backup-nodes-* 2>/dev/null || true)
+    say "原配置已备份到 $backup/profiles（自动保留最近 5 份节点同步备份）"
     say "已从 $count 个订阅文件同步最新节点到「组合配置」（${SUB_FILE[existing]}）。在 Clash Verge「订阅」页点一下重新激活即可生效。" "$GREEN"
+    notify_auto_sync normal 'Clash AI Guard：已同步最新机场节点' "已从 ${count} 个订阅同步节点到「组合配置」（内核校验通过）。在 Clash Verge「订阅」页点一下「组合配置」即可热生效。"
 )
 
 # ───────────── 公共验证辅助函数 ─────────────
@@ -3330,6 +3375,13 @@ preflight_and_dispatch() {
         update_nodes || exit 1
         if [[ -n $EXPORT_MOBILE ]]; then export_mobile "$EXPORT_MOBILE" || exit 1; fi
         exit 0
+    fi
+    if [[ -n $AUTO_SYNC && $OS_KIND != linux ]]; then
+        die '--auto-sync 目前仅支持 Linux（systemd --user）；macOS 请在更新订阅后手动运行 --update-nodes。'
+    fi
+    if [[ -n $AUTO_SYNC ]] && (( ! FULL_SETUP_SET )); then
+        manage_auto_sync "$AUTO_SYNC"
+        exit $?
     fi
     if [[ -n $EXPORT_MOBILE ]] && (( ! FULL_SETUP_SET )); then
         export_mobile "$EXPORT_MOBILE" || exit 1
