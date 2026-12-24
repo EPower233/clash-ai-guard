@@ -1244,7 +1244,7 @@ function Invoke-ExportMobile([string]$outDir, [string]$sourceProfile = '') {
             if ($skipBlock) { if ($l -match "^\s*#\s*setup-clash-ai:\s*$skipBlock-end\b") { $skipBlock = '' }; continue }
             if ($l -match '^\s*listen:\s*') { continue }
             if ($l -match '^\s*fake-ip-range6:\s*') { continue }
-            $dl = $l.Replace('#直连-备用', '').Replace('#直连', '')
+            $dl = $l.Replace('#直连-备用', '').Replace('#直连-默认', '').Replace('#直连', '')
             if ($dl -match '^\s*ipv6:\s*(?:true|false)\s*(?:#.*)?$') { $dl = '  ipv6: false' }
             if ($migrateDns -and $dl -match '^\s*# DNS 规则表第 4 条：') { continue }
             if ($dl -match '^(\s*[''"]?(?:rule-set:loyal-private|geosite:private)[''"]?:)\s*(.*)$') {
@@ -2827,7 +2827,7 @@ try {
         $directTarget = '直连'
         $proxyDns = "['https://223.5.5.5/dns-query#直连-备用', 'https://1.12.12.12/dns-query#直连-备用']"
         $directDns = "['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        $privateDns = "$(YQ "$LanDns#直连")"
+        $privateDns = "$(YQ "$LanDns#直连-默认")"
     } elseif ($DualExit -eq 'all') {
         $splitProxyItems = ''
         $splitGroup = ''
@@ -2902,7 +2902,7 @@ try {
             '  # IPv6 防泄露守卫前置（ipv6-mode=guard）：放行回环/链路本地/ULA/组播直连，并抢在 lancidr 之前阻断 NAT64（64:ff9b::/96）'
             '  - IP-CIDR6,::1/128,DIRECT,no-resolve'
             '  - IP-CIDR6,fe80::/10,DIRECT,no-resolve'
-            '  - IP-CIDR6,fd00::/8,DIRECT,no-resolve'
+            '  - IP-CIDR6,fc00::/7,DIRECT,no-resolve'
             '  - IP-CIDR6,ff00::/8,DIRECT,no-resolve'
             '  - IP-CIDR6,64:ff9b::/96,REJECT,no-resolve'
             '  - IP-CIDR6,64:ff9b:1::/48,REJECT,no-resolve'
@@ -2935,7 +2935,7 @@ try {
         $safeTarget = '直连'
         $safeRuleProxy = "`n    proxy: 直连"
         $safeDns = "['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        $safePrivateDns = "$(YQ "$LanDns#直连")"
+        $safePrivateDns = "$(YQ "$LanDns#直连-默认")"
     } else {
         $safeProxies = ''
         $safeGroup = ''

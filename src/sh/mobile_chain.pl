@@ -914,6 +914,7 @@ if ($cmd eq 'export-mobile') {
             fail('找不到 DNS 出口对应的策略组，请完整重跑。') unless $dns_group || exists $used_names{DNS};
         }
         $dl =~ s/#直连-备用//g;
+        $dl =~ s/#直连-默认//g;
         $dl =~ s/#直连//g;
         if ($dl =~ /^(\s*['"]?(?:rule-set:loyal-private|geosite:private)['"]?:)\s*(.*)$/) {
             my ($key, $value) = ($1, $2);

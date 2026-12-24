@@ -1121,7 +1121,7 @@ build_and_validate_profiles() {
         direct_target='直连'
         proxy_dns="['https://223.5.5.5/dns-query#直连-备用', 'https://1.12.12.12/dns-query#直连-备用']"
         direct_dns="['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        private_dns="$(yq "${LAN_DNS}#直连")"
+        private_dns="$(yq "${LAN_DNS}#直连-默认")"
     elif [[ $DUAL_EXIT == all ]]; then
         private_dns="$(yq "$LAN_DNS")"
     elif [[ -n $LAN_DNS ]]; then
@@ -1260,7 +1260,7 @@ build_and_validate_profiles() {
         ipv6_enabled='true'
         dns_ipv6='true'
         dns_fake_ip_range6=$'\n  fake-ip-range6: 2001:2::/64'
-        ipv6_guard_pre_rules=$'  # setup-clash-ai: ipv6-guard-begin\n  # IPv6 防泄露守卫前置（ipv6-mode=guard）：放行回环/链路本地/ULA/组播直连，并抢在 lancidr 之前阻断 NAT64（64:ff9b::/96）\n  - IP-CIDR6,::1/128,DIRECT,no-resolve\n  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n  - IP-CIDR6,fd00::/8,DIRECT,no-resolve\n  - IP-CIDR6,ff00::/8,DIRECT,no-resolve\n  - IP-CIDR6,64:ff9b::/96,REJECT,no-resolve\n  - IP-CIDR6,64:ff9b:1::/48,REJECT,no-resolve\n  # setup-clash-ai: ipv6-guard-end\n'
+        ipv6_guard_pre_rules=$'  # setup-clash-ai: ipv6-guard-begin\n  # IPv6 防泄露守卫前置（ipv6-mode=guard）：放行回环/链路本地/ULA（RFC 4193 fc00::/7）/组播直连，并抢在 lancidr 之前阻断 NAT64（64:ff9b::/96）\n  - IP-CIDR6,::1/128,DIRECT,no-resolve\n  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n  - IP-CIDR6,fc00::/7,DIRECT,no-resolve\n  - IP-CIDR6,ff00::/8,DIRECT,no-resolve\n  - IP-CIDR6,64:ff9b::/96,REJECT,no-resolve\n  - IP-CIDR6,64:ff9b:1::/48,REJECT,no-resolve\n  # setup-clash-ai: ipv6-guard-end\n'
         ipv6_guard_post_rules=$'  # setup-clash-ai: ipv6-guard-begin\n  # IPv6 防泄露守卫兜底：国内 IPv6（loyal-cncidr）已放行直连，其余未命中代理/国内规则的裸公网 IPv6 一律 REJECT\n  - IP-CIDR6,::/0,REJECT,no-resolve\n  # setup-clash-ai: ipv6-guard-end\n'
     fi
 
@@ -1312,7 +1312,7 @@ build_and_validate_profiles() {
         safe_target='直连'
         safe_rule_proxy=$'\n    proxy: 直连'
         safe_dns="['https://223.5.5.5/dns-query#直连', 'https://1.12.12.12/dns-query#直连']"
-        safe_private_dns="$(yq "${LAN_DNS}#直连")"
+        safe_private_dns="$(yq "${LAN_DNS}#直连-默认")"
     elif [[ -n $LAN_DNS ]]; then
         safe_private_dns="$(yq "$LAN_DNS")"
     fi
@@ -1682,6 +1682,9 @@ print_finish_steps() {
     if [[ -n $(group_now AI) ]]; then say '  1. Clash Verge 已经在用「组合配置」。'
     elif clash_running; then say '  1. Clash Verge 在运行：到「订阅」页确认「组合配置」是当前配置（没有的话点一下它）。'
     else say '  1. 打开 Clash Verge（会自动启用「组合配置」）。'; fi
+    if [[ $OS_KIND == linux ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet clash-verge-service 2>/dev/null && ! clash_running; then
+        say '     检测到后台 clash-verge-service 服务仍在运行：无桌面会话（如 SSH）下只写入磁盘不会重载旧配置，请在桌面打开 Clash Verge 重新激活「组合配置」（或重启系统）。' "$YELLOW"
+    fi
     say '  2. 马上到「代理」页，在 AI 组里选一个节点（AI 组默认是「拒绝」，不选的话 AI 与 Google 全系都连不上）。'
     if [[ -n $CHAIN_NAMES_QUOTED ]]; then
         say "     已配置链式代理：记得同时在「链式前置」组选一个高速机场中转节点$( (( ENABLE_CLAUDE_GROUP )) && printf '，并在「Claude」组确认选好独享落地节点' )。" "$CYAN"

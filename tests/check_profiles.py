@@ -145,7 +145,7 @@ def check_profile(
     ipv6_guard_pre = (
         "IP-CIDR6,::1/128,DIRECT,no-resolve",
         "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
-        "IP-CIDR6,fd00::/8,DIRECT,no-resolve",
+        "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
         "IP-CIDR6,ff00::/8,DIRECT,no-resolve",
         "IP-CIDR6,64:ff9b::/96,REJECT,no-resolve",
         "IP-CIDR6,64:ff9b:1::/48,REJECT,no-resolve",
