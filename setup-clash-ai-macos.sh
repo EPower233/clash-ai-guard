@@ -278,45 +278,45 @@ fi
 yq() { printf "'%s'" "${1//\'/\'\'}"; }
 esc_re() { printf '%s' "$1" | sed 's/[][\\^$.|?*+(){}]/\\&/g'; }
 
-# 按行读写文件（去掉 CR），读进全局数组 LINES，兼容无 nameref 的 Bash 3.2
-load_lines() { local l; LINES=(); while IFS= read -r l || [[ -n $l ]]; do LINES+=("${l%$'\r'}"); done < "$1"; }
-save_lines() { printf '%s\n' "${LINES[@]}" | atomic_write "$1"; }
+# 按行读写文件（去掉 CR），读进全局数组 FILE_LINES，兼容无 nameref 的 Bash 3.2
+load_lines() { local l; FILE_LINES=(); while IFS= read -r l || [[ -n $l ]]; do FILE_LINES+=("${l%$'\r'}"); done < "$1"; }
+save_lines() { printf '%s\n' "${FILE_LINES[@]}" | atomic_write "$1"; }
 set_top_key() {
     local k=$1 v=$2 i
-    for i in "${!LINES[@]}"; do [[ ${LINES[i]} == "$k:"* ]] && { LINES[i]="$k: $v"; return; }; done
-    LINES+=("$k: $v")
+    for i in "${!FILE_LINES[@]}"; do [[ ${FILE_LINES[i]} == "$k:"* ]] && { FILE_LINES[i]="$k: $v"; return; }; done
+    FILE_LINES+=("$k: $v")
 }
 set_tun_key() {
     local k=$1 v=$2 i t=-1
-    for i in "${!LINES[@]}"; do [[ ${LINES[i]} == 'tun:' ]] && { t=$i; break; }; done
-    if (( t < 0 )); then for i in "${!LINES[@]}"; do [[ ${LINES[i]} == 'tun: {}' ]] && { LINES[i]='tun:'; t=$i; break; }; done; fi
-    if (( t < 0 )); then LINES+=('tun:'); t=$(( ${#LINES[@]} - 1 )); fi
-    for (( i = t + 1; i < ${#LINES[@]}; i++ )); do
-        [[ ${LINES[i]} == [[:space:]]* ]] || break
-        [[ ${LINES[i]} == "  $k:"* ]] && { LINES[i]="  $k: $v"; return; }
+    for i in "${!FILE_LINES[@]}"; do [[ ${FILE_LINES[i]} == 'tun:' ]] && { t=$i; break; }; done
+    if (( t < 0 )); then for i in "${!FILE_LINES[@]}"; do [[ ${FILE_LINES[i]} == 'tun: {}' ]] && { FILE_LINES[i]='tun:'; t=$i; break; }; done; fi
+    if (( t < 0 )); then FILE_LINES+=('tun:'); t=$(( ${#FILE_LINES[@]} - 1 )); fi
+    for (( i = t + 1; i < ${#FILE_LINES[@]}; i++ )); do
+        [[ ${FILE_LINES[i]} == [[:space:]]* ]] || break
+        [[ ${FILE_LINES[i]} == "  $k:"* ]] && { FILE_LINES[i]="  $k: $v"; return; }
     done
-    LINES=("${LINES[@]:0:t+1}" "  $k: $v" "${LINES[@]:t+1}")
+    FILE_LINES=("${FILE_LINES[@]:0:t+1}" "  $k: $v" "${FILE_LINES[@]:t+1}")
 }
 set_tun_list() {
     local k=$1 i t=-1 end v
     shift
     local -a items=()
     for v in "$@"; do items+=("  - $v"); done
-    for i in "${!LINES[@]}"; do [[ ${LINES[i]} == 'tun:' ]] && { t=$i; break; }; done
-    if (( t < 0 )); then for i in "${!LINES[@]}"; do [[ ${LINES[i]} == 'tun: {}' ]] && { LINES[i]='tun:'; t=$i; break; }; done; fi
-    if (( t < 0 )); then LINES+=('tun:'); t=$(( ${#LINES[@]} - 1 )); fi
-    for (( i = t + 1; i < ${#LINES[@]}; i++ )); do
-        [[ ${LINES[i]} == [[:space:]]* ]] || break
-        if [[ ${LINES[i]} == "  $k:"* ]]; then
+    for i in "${!FILE_LINES[@]}"; do [[ ${FILE_LINES[i]} == 'tun:' ]] && { t=$i; break; }; done
+    if (( t < 0 )); then for i in "${!FILE_LINES[@]}"; do [[ ${FILE_LINES[i]} == 'tun: {}' ]] && { FILE_LINES[i]='tun:'; t=$i; break; }; done; fi
+    if (( t < 0 )); then FILE_LINES+=('tun:'); t=$(( ${#FILE_LINES[@]} - 1 )); fi
+    for (( i = t + 1; i < ${#FILE_LINES[@]}; i++ )); do
+        [[ ${FILE_LINES[i]} == [[:space:]]* ]] || break
+        if [[ ${FILE_LINES[i]} == "  $k:"* ]]; then
             end=$(( i + 1 ))
-            while (( end < ${#LINES[@]} )) && [[ ${LINES[end]} =~ ^[[:space:]]+-[[:space:]] ]]; do
+            while (( end < ${#FILE_LINES[@]} )) && [[ ${FILE_LINES[end]} =~ ^[[:space:]]+-[[:space:]] ]]; do
                 end=$(( end + 1 ))
             done
-            LINES=("${LINES[@]:0:i}" "  $k:" "${items[@]}" "${LINES[@]:end}")
+            FILE_LINES=("${FILE_LINES[@]:0:i}" "  $k:" "${items[@]}" "${FILE_LINES[@]:end}")
             return
         fi
     done
-    LINES=("${LINES[@]:0:t+1}" "  $k:" "${items[@]}" "${LINES[@]:t+1}")
+    FILE_LINES=("${FILE_LINES[@]:0:t+1}" "  $k:" "${items[@]}" "${FILE_LINES[@]:t+1}")
 }
 
 # ───────────── 订阅与节点 ─────────────
@@ -3227,14 +3227,14 @@ write_verge_and_profiles() {
         file="$uid.yaml"
         local -a item=("- uid: $uid" '  type: local' "  name: $PROFILE_NAME" "  file: $file" "  desc: 由 ${SCRIPT_NAME} 生成" "  updated: $(date +%s)")
         items_at=-1
-        for i in "${!LINES[@]}"; do
-            [[ ${LINES[i]} =~ $RE_ITEMS_EMPTY ]] && LINES[i]='items:'
-            [[ ${LINES[i]} == 'items:' ]] && { items_at=$i; break; }
+        for i in "${!FILE_LINES[@]}"; do
+            [[ ${FILE_LINES[i]} =~ $RE_ITEMS_EMPTY ]] && FILE_LINES[i]='items:'
+            [[ ${FILE_LINES[i]} == 'items:' ]] && { items_at=$i; break; }
         done
-        if (( items_at < 0 )); then LINES+=('items:'); items_at=$(( ${#LINES[@]} - 1 )); fi
-        insert_at=${#LINES[@]}
-        for (( i = items_at + 1; i < ${#LINES[@]}; i++ )); do [[ ${LINES[i]} =~ ^[A-Za-z_]+: ]] && { insert_at=$i; break; }; done
-        LINES=("${LINES[@]:0:insert_at}" "${item[@]}" "${LINES[@]:insert_at}")
+        if (( items_at < 0 )); then FILE_LINES+=('items:'); items_at=$(( ${#FILE_LINES[@]} - 1 )); fi
+        insert_at=${#FILE_LINES[@]}
+        for (( i = items_at + 1; i < ${#FILE_LINES[@]}; i++ )); do [[ ${FILE_LINES[i]} =~ ^[A-Za-z_]+: ]] && { insert_at=$i; break; }; done
+        FILE_LINES=("${FILE_LINES[@]:0:insert_at}" "${item[@]}" "${FILE_LINES[@]:insert_at}")
         say "新建组合配置（${file}）"
     fi
     printf '%s\n' "$PROFILE_TEXT" | atomic_write "$VERGE_DIR/profiles/$file" || die '写组合配置失败。'
@@ -3253,20 +3253,20 @@ write_verge_and_profiles() {
     [[ $SAFE_DIRECT_SCOPE == claude-only ]] && safe_desc='仅拒绝 Claude / Anthropic / Persona 请求，其余流量直连（保持规则模式与 TUN 开启）'
     local -a safe_item=("- uid: $safe_uid" '  type: local' "  name: $SAFE_DIRECT_NAME" "  file: $safe_file" "  desc: $safe_desc" "  updated: $(date +%s)")
         items_at=-1
-        for i in "${!LINES[@]}"; do
-            [[ ${LINES[i]} =~ $RE_ITEMS_EMPTY ]] && LINES[i]='items:'
-            [[ ${LINES[i]} == 'items:' ]] && { items_at=$i; break; }
+        for i in "${!FILE_LINES[@]}"; do
+            [[ ${FILE_LINES[i]} =~ $RE_ITEMS_EMPTY ]] && FILE_LINES[i]='items:'
+            [[ ${FILE_LINES[i]} == 'items:' ]] && { items_at=$i; break; }
         done
-        if (( items_at < 0 )); then LINES+=('items:'); items_at=$(( ${#LINES[@]} - 1 )); fi
-        insert_at=${#LINES[@]}
-        for (( i = items_at + 1; i < ${#LINES[@]}; i++ )); do [[ ${LINES[i]} =~ ^[A-Za-z_]+: ]] && { insert_at=$i; break; }; done
-        LINES=("${LINES[@]:0:insert_at}" "${safe_item[@]}" "${LINES[@]:insert_at}")
+        if (( items_at < 0 )); then FILE_LINES+=('items:'); items_at=$(( ${#FILE_LINES[@]} - 1 )); fi
+        insert_at=${#FILE_LINES[@]}
+        for (( i = items_at + 1; i < ${#FILE_LINES[@]}; i++ )); do [[ ${FILE_LINES[i]} =~ ^[A-Za-z_]+: ]] && { insert_at=$i; break; }; done
+        FILE_LINES=("${FILE_LINES[@]:0:insert_at}" "${safe_item[@]}" "${FILE_LINES[@]:insert_at}")
         say "新建安全直连配置（${safe_file}）"
     fi
     printf '%s\n' "$SAFE_PROFILE_TEXT" | atomic_write "$VERGE_DIR/profiles/$safe_file" || die '写安全直连配置失败。'
 
-    cur=-1; for i in "${!LINES[@]}"; do [[ ${LINES[i]} == current:* ]] && { cur=$i; break; }; done
-    if (( cur >= 0 )); then LINES[cur]="current: $uid"; else LINES=("current: $uid" "${LINES[@]}"); fi
+    cur=-1; for i in "${!FILE_LINES[@]}"; do [[ ${FILE_LINES[i]} == current:* ]] && { cur=$i; break; }; done
+    if (( cur >= 0 )); then FILE_LINES[cur]="current: $uid"; else FILE_LINES=("current: $uid" "${FILE_LINES[@]}"); fi
     save_lines "$VERGE_DIR/profiles.yaml" || die '写 profiles.yaml 失败。'
 
     if [[ -n $EXPORT_MOBILE ]]; then export_mobile "$EXPORT_MOBILE" "$VERGE_DIR/profiles/$file" || exit 1; fi
