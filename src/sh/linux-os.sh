@@ -269,14 +269,17 @@ configure_active_links() {
         if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") != "$uuid" ]] ||
            ! "${SUDO[@]}" nmcli connection modify uuid "$uuid" "${changes[@]}" ||
            [[ $(nmcli -g ipv4.route-metric connection show uuid "$uuid") != "$wanted" ]] ||
-           { [[ $IPV6_MODE == guard ]] && [[ $(nmcli -g ipv6.ignore-auto-dns connection show uuid "$uuid") != yes ]]; } ||
+           { [[ $IPV6_MODE == guard && $DUAL_EXIT == split && $dev == "$CLASH_IF" ]] && [[ $(nmcli -g ipv6.method connection show uuid "$uuid") != disabled ]]; } ||
+           { [[ $IPV6_MODE == guard ]] && ! [[ $DUAL_EXIT == split && $dev == "$CLASH_IF" ]] && [[ $(nmcli -g ipv6.ignore-auto-dns connection show uuid "$uuid") != yes ]]; } ||
            { [[ $IPV6_MODE != guard ]] && [[ $(nmcli -g ipv6.method connection show uuid "$uuid") != disabled ]]; }; then
             say "$dev 活动连接改变或写入无法确认，请核对备份。" "$YELLOW"
             continue
         fi
         if [[ $(nmcli -g GENERAL.CON-UUID device show "$dev") == "$uuid" ]] &&
            "${SUDO[@]}" nmcli device reapply "$dev" >/dev/null 2>&1; then
-            if [[ $IPV6_MODE == guard ]]; then
+            if [[ $IPV6_MODE == guard && $DUAL_EXIT == split && $dev == "$CLASH_IF" ]]; then
+                say "$dev 当前连接已更新（split + guard 模式已关闭纯代理副网卡 IPv6，IPv4 跃点数 $wanted）。"
+            elif [[ $IPV6_MODE == guard ]]; then
                 say "$dev 当前连接已更新（guard 模式保留 ipv6.method=${method}，已设 ipv6.ignore-auto-dns=yes，IPv4 跃点数 $wanted）。"
             else
                 say "$dev 当前连接已更新，IPv6 设为 disabled，IPv4 跃点数 $wanted。"
