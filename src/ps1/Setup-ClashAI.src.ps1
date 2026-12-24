@@ -13,6 +13,7 @@
     -Subscriptions 'all' -AiKeywords ';GPT' -TimeZone 'Singapore Standard Time' -AdBlock off -DualExit no -RestartClash -Yes
 
   其他参数：
+    -AiKeywords    按订阅指定 AI 层正则（分号隔开）；传 chain-only 则彻底不纳机场节点、跳过正则筛选，仅用链式独享落地
     -ChainNodes    链式代理（dialer-proxy）独享落地节点：填分享链接（vmess/vless/trojan/ss/hy2/socks5，多个用逗号隔开）、节点文件路径，或 keep（保留已有链式节点）
     -ClaudeGroup   auto|on|off：配了链式节点时是否单独建「Claude」锁死组（默认 auto = 有链式节点时自动开启，Claude 全系仅走该落地 IP）
     -IntranetDomains 企业 / 校园网内外网分离域名（多个用逗号隔开，如 example.edu.cn）；联动直连、fake-ip-filter、sniffer 与内网 DNS（可单网卡配合 -LanDns）
@@ -2142,29 +2143,42 @@ try {
     }
 
     # 2. 每个订阅里怎么认出能用 AI 的节点
-    Say ''
-    Say 'AI 层只放能用 AI 的节点。机场注明了哪些节点能用 AI（比如名字带 GPT，或只有某几个地区）时，输入关键词，多个用 | 隔开；直接回车 = 按支持 AI 的地区筛。'
-    $kwList = @()
-    if ($PSBoundParameters.ContainsKey('AiKeywords')) { $kwList = @([string]$AiKeywords -split ';') }
-    $aiParts = @(); $preview = @()
-    for ($i = 0; $i -lt $chosen.Count; $i++) {
-        $s = $chosen[$i]
-        while ($true) {
-            $kw = if ($PSBoundParameters.ContainsKey('AiKeywords')) { if ($i -lt $kwList.Count) { $kwList[$i].Trim() } else { '' } } else { Ask "订阅「$($s.Name)」的 AI 节点关键词（区分大小写）" '' }
-            if (Test-Regex $kw) { break }
-            if ($PSBoundParameters.ContainsKey('AiKeywords')) { throw "AI 节点关键词「$kw」不是有效的正则表达式。" }
-            Say "  「$kw」不是有效的正则表达式，请重新输入" 'Yellow'
+    $aiParts = @(); $preview = @(); $aiChainOnly = $false
+    if ($PSBoundParameters.ContainsKey('AiKeywords') -and ([string]$AiKeywords).Trim().ToLowerInvariant() -eq 'chain-only') {
+        $aiChainOnly = $true
+        Say ''
+        Say '  AI 层：纯自建落地模式（chain-only），不纳入任何机场订阅节点，彻底跳过正则筛选。'
+    } else {
+        Say ''
+        Say 'AI 层只放能用 AI 的节点。机场注明了哪些节点能用 AI（比如名字带 GPT，或只有某几个地区）时，输入关键词，多个用 | 隔开；直接回车 = 按支持 AI 的地区筛（也可填 chain-only 仅用独享链式落地）。'
+        $kwList = @()
+        if ($PSBoundParameters.ContainsKey('AiKeywords')) { $kwList = @([string]$AiKeywords -split ';') }
+        :subLoop for ($i = 0; $i -lt $chosen.Count; $i++) {
+            $s = $chosen[$i]
+            while ($true) {
+                $kw = if ($PSBoundParameters.ContainsKey('AiKeywords')) { if ($i -lt $kwList.Count) { $kwList[$i].Trim() } else { '' } } else { Ask "订阅「$($s.Name)」的 AI 节点关键词（区分大小写）" '' }
+                if ($kw.ToLowerInvariant() -eq 'chain-only') {
+                    $aiChainOnly = $true; $aiParts = @()
+                    Say '  AI 层：纯自建落地模式（chain-only），不纳入任何机场订阅节点，彻底跳过正则筛选。'
+                    break subLoop
+                }
+                if (Test-Regex $kw) { break }
+                if ($PSBoundParameters.ContainsKey('AiKeywords')) { throw "AI 节点关键词「$kw」不是有效的正则表达式。" }
+                Say "  「$kw」不是有效的正则表达式，请重新输入" 'Yellow'
+            }
+            $pattern = if ($kw) { $kw } else { $RegionAI }
+            $aiParts += '^' + (EscRe "[$($s.Key)] ") + '.*(' + $pattern + ')'
+            $nodes = @(Get-NodeNames $s.File | Where-Object { $_ -cmatch $pattern -and $_ -cnotmatch $BlockAI })
+            $preview += [pscustomobject]@{ Sub = $s.Name; Count = $nodes.Count; Nodes = $nodes }
         }
-        $pattern = if ($kw) { $kw } else { $RegionAI }
-        $aiParts += '^' + (EscRe "[$($s.Key)] ") + '.*(' + $pattern + ')'
-        $nodes = @(Get-NodeNames $s.File | Where-Object { $_ -cmatch $pattern -and $_ -cnotmatch $BlockAI })
-        $preview += [pscustomobject]@{ Sub = $s.Name; Count = $nodes.Count; Nodes = $nodes }
+        if (-not $aiChainOnly) {
+            foreach ($p in $preview) {
+                if ($p.Count -eq 0) { Say ("  ！订阅「{0}」没有节点能进 AI 层，检查关键词" -f $p.Sub) 'Yellow' }
+                else { Say ("  「{0}」能进 AI 层的 {1} 个节点：{2}" -f $p.Sub, $p.Count, ($p.Nodes -join '、')) }
+            }
+            if (@($preview | Where-Object { $_.Count -gt 0 }).Count -eq 0) { throw 'AI 层一个节点都没有，请换关键词重新运行。' }
+        }
     }
-    foreach ($p in $preview) {
-        if ($p.Count -eq 0) { Say ("  ！订阅「{0}」没有节点能进 AI 层，检查关键词" -f $p.Sub) 'Yellow' }
-        else { Say ("  「{0}」能进 AI 层的 {1} 个节点：{2}" -f $p.Sub, $p.Count, ($p.Nodes -join '、')) }
-    }
-    if (@($preview | Where-Object { $_.Count -gt 0 }).Count -eq 0) { throw 'AI 层一个节点都没有，请换关键词重新运行。' }
 
     # 3. 时区
     if (-not $TimeZone) {
@@ -2390,7 +2404,13 @@ try {
     function Expand-Shared([string]$t) {
         return $t.Replace('{{SHARED_CLAUDE_CORE}}', $SharedRulesAndDns.ClaudeCore.TrimEnd()).Replace('{{SHARED_AI_CORE}}', $SharedRulesAndDns.AiCore.TrimEnd()).Replace('{{SHARED_AI_EXCLUDE}}', $SharedRulesAndDns.AiExclude.TrimEnd()).Replace('{{SHARED_FAKE_IP_FILTER}}', $SharedRulesAndDns.FakeIpFilter.TrimEnd()).Replace('{{SHARED_SNIFFER}}', $SharedRulesAndDns.Sniffer.TrimEnd())
     }
-    $profileText = (Expand-Shared $Template).Replace('{{IPV6_ENABLED}}', $ipv6Enabled).Replace('{{DNS_IPV6}}', $dnsIpv6).Replace('{{DNS_FAKE_IP_RANGE6}}', $dnsFakeIpRange6).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{USE}}', $use).Replace('{{AI_FILTER}}', (YQ ($aiParts -join '|'))).Replace('{{AI_EXCLUDE}}', (YQ $BlockAI)).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{MESH_RULES}}', $combMesh.Rules).Replace('{{IPV6_GUARD_PRE_RULES}}', $ipv6GuardPreRules).Replace('{{IPV6_GUARD_POST_RULES}}', $ipv6GuardPostRules).Replace('{{GAME_RULES}}', $gameRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $combMesh.FakeIp).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $combMesh.DnsPolicy).Replace('{{PRIVATE_DNS}}', $privateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $combMesh.SnifferSkip) + "`n"
+    if ($aiChainOnly) {
+        if ($resolvedChains.Count -eq 0) { throw '-AiKeywords chain-only 需要配合链式独享落地节点（-ChainNodes）使用，否则 AI 组没有可用节点。' }
+        $aiProvidersBlock = ''
+    } else {
+        $aiProvidersBlock = "    use: $use`n    filter: $(YQ ($aiParts -join '|'))`n    exclude-filter: $(YQ $BlockAI)`n"
+    }
+    $profileText = (Expand-Shared $Template).Replace('{{IPV6_ENABLED}}', $ipv6Enabled).Replace('{{DNS_IPV6}}', $dnsIpv6).Replace('{{DNS_FAKE_IP_RANGE6}}', $dnsFakeIpRange6).Replace('{{TOP_PROXIES}}', $topProxies).Replace('{{PROVIDERS}}', $prov).Replace('{{CHAIN_GROUPS}}', $chainGroups).Replace('{{AI_PROXIES}}', $aiProxies).Replace('{{AI_PROVIDERS_BLOCK}}', $aiProvidersBlock).Replace('{{USE}}', $use).Replace('{{AD_PROXIES}}', $adProxies).Replace('{{GAME_GROUP}}', $gameGroup).Replace('{{SPLIT_GROUP}}', $splitGroup).Replace('{{CLAUDE_TARGET}}', $claudeTarget).Replace('{{DIRECT_TARGET}}', $directTarget).Replace('{{MESH_RULES}}', $combMesh.Rules).Replace('{{IPV6_GUARD_PRE_RULES}}', $ipv6GuardPreRules).Replace('{{IPV6_GUARD_POST_RULES}}', $ipv6GuardPostRules).Replace('{{GAME_RULES}}', $gameRules).Replace('{{INTRANET_RULES}}', $intranetRules).Replace('{{INTRANET_FAKE_IP}}', $intranetFakeIp).Replace('{{MESH_FAKE_IP}}', $combMesh.FakeIp).Replace('{{PROXY_DNS}}', $proxyDns).Replace('{{DIRECT_DNS}}', $directDns).Replace('{{INTRANET_DNS_POLICY}}', $intranetDnsPolicy).Replace('{{MESH_DNS_POLICY}}', $combMesh.DnsPolicy).Replace('{{PRIVATE_DNS}}', $privateDns).Replace('{{INTRANET_SNIFFER_SKIP}}', $intranetSnifferSkip).Replace('{{MESH_SNIFFER_SKIP}}', $combMesh.SnifferSkip) + "`n"
 
     # 生成「安全直连」配置（封死 AI / KYC / Google / Copilot，放行普通必应搜索与验证码/Apple ID，其余全部直连）
     if ($DualExit -ne 'no') {

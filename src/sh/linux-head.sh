@@ -11,6 +11,7 @@
 # 每个选项也可以用参数直接给出，给了就不再问，例如：
 #   bash setup-clash-ai.sh --subscriptions all --ai-keywords ';GPT' --timezone Asia/Singapore --adblock off --dual-exit no --yes
 # 其他参数：
+#   --ai-keywords 规则/chain-only 按订阅指定 AI 层正则（分号隔开）；传 chain-only 则彻底不纳机场节点、跳过正则筛选，仅用链式独享落地
 #   --chain-nodes 文件/链接/keep/none/-  建议用私密文件或 - 从标准输入读一行。已有链默认保留，清除才传 none
 #   --claude-group auto|on|off    默认 auto 在有链式节点时建立「Claude」组，首项 REJECT
 #   --export-mobile 目录          导出手机端配置（ClashMi-Mobile.yaml 与 Shadowrocket-AI.conf）到指定目录

@@ -11,6 +11,7 @@
 # 每个选项也可以用参数直接给出，给了就不再问，例如：
 #   bash setup-clash-ai.sh --subscriptions all --ai-keywords ';GPT' --timezone Asia/Singapore --adblock off --dual-exit no --yes
 # 其他参数：
+#   --ai-keywords 规则/chain-only 按订阅指定 AI 层正则（分号隔开）；传 chain-only 则彻底不纳机场节点、跳过正则筛选，仅用链式独享落地
 #   --chain-nodes 文件/链接/keep/none/-  建议用私密文件或 - 从标准输入读一行。已有链默认保留，清除才传 none
 #   --claude-group auto|on|off    默认 auto 在有链式节点时建立「Claude」组，首项 REJECT
 #   --export-mobile 目录          导出手机端配置（ClashMi-Mobile.yaml 与 Shadowrocket-AI.conf）到指定目录
@@ -56,7 +57,7 @@ DEFAULT_IF='' CLASH_IF='' LAN_DNS='' INTRANET_DOMAINS='' CLASH_DIR='' MIHOMO=''
 MESH_VPN='' MESH_CIDRS='' MESH_DOMAINS=''
 INTRANET_LIST=() MESH_VPN_LIST=() MESH_CIDR_LIST=() MESH_DOMAIN_LIST=()
 CHAIN_NODES='' CLAUDE_GROUP='auto' EXPORT_MOBILE='' SAFE_DIRECT_SCOPE='all' IPV6_MODE='off'
-SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
+SUBSCRIPTIONS_SET=0 AI_KEYWORDS_SET=0 AI_CHAIN_ONLY=0 CHAIN_NODES_SET=0 FULL_SETUP_SET=0
 
 usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
 
@@ -2380,10 +2381,7 @@ proxy-groups:
   - name: AI
     type: select
     proxies: {{AI_PROXIES}}
-    use: {{USE}}
-    filter: {{AI_FILTER}}
-    exclude-filter: {{AI_EXCLUDE}}
-  # 其他层：其余所有需要代理的流量。
+{{AI_PROVIDERS_BLOCK}}  # 其他层：其余所有需要代理的流量。
   - name: 其他
     type: select
     use: {{USE}}
@@ -2748,26 +2746,39 @@ select_subscriptions_and_ai() {
     done
 
     # 每个订阅里怎么认出能用 AI 的节点
-    say ''
-    say 'AI 层只放能用 AI 的节点。机场注明了哪些节点能用 AI（比如名字带 GPT，或只有某几个地区）时，输入关键词，多个用 | 隔开；直接回车 = 按支持 AI 的地区筛。'
     AI_PARTS=()
-    (( AI_KEYWORDS_SET )) && IFS=';' read -r -a kw_list <<< "$AI_KEYWORDS"
-    for p in "${!CHOSEN[@]}"; do
-        i=${CHOSEN[p]}
-        while true; do
-            if (( AI_KEYWORDS_SET )); then kw=$(trim "${kw_list[p]:-}"); else ask "订阅「${SUB_NAME[i]}」的 AI 节点关键词（区分大小写）" ''; kw=$REPLY_VAL; fi
-            test_regex "$kw" && break
-            (( AI_KEYWORDS_SET )) && die "AI 节点关键词「${kw}」不是有效的正则表达式。"
-            say "  「${kw}」不是有效的正则表达式，请重新输入" "$YELLOW"
+    AI_CHAIN_ONLY=0
+    if (( AI_KEYWORDS_SET )) && [[ $(lower "$(trim "$AI_KEYWORDS")") == chain-only ]]; then
+        AI_CHAIN_ONLY=1
+        say ''
+        say '  AI 层：纯自建落地模式（chain-only），不纳入任何机场订阅节点，彻底跳过正则筛选。'
+    else
+        say ''
+        say 'AI 层只放能用 AI 的节点。机场注明了哪些节点能用 AI（比如名字带 GPT，或只有某几个地区）时，输入关键词，多个用 | 隔开；直接回车 = 按支持 AI 的地区筛（也可填 chain-only 仅用独享链式落地）。'
+        (( AI_KEYWORDS_SET )) && IFS=';' read -r -a kw_list <<< "$AI_KEYWORDS"
+        for p in "${!CHOSEN[@]}"; do
+            i=${CHOSEN[p]}
+            while true; do
+                if (( AI_KEYWORDS_SET )); then kw=$(trim "${kw_list[p]:-}"); else ask "订阅「${SUB_NAME[i]}」的 AI 节点关键词（区分大小写）" ''; kw=$REPLY_VAL; fi
+                if [[ $(lower "$kw") == chain-only ]]; then
+                    AI_CHAIN_ONLY=1
+                    AI_PARTS=()
+                    say '  AI 层：纯自建落地模式（chain-only），不纳入任何机场订阅节点，彻底跳过正则筛选。'
+                    break 2
+                fi
+                test_regex "$kw" && break
+                (( AI_KEYWORDS_SET )) && die "AI 节点关键词「${kw}」不是有效的正则表达式。"
+                say "  「${kw}」不是有效的正则表达式，请重新输入" "$YELLOW"
+            done
+            pattern=${kw:-$REGION_AI}
+            AI_PARTS+=("^$(esc_re "[${KEYS[p]}] ").*($pattern)")
+            nodes=()
+            while IFS= read -r n; do nodes+=("$n"); done < <(node_names "${SUB_FILE[i]}" | re_keep "$pattern" | re_drop "$BLOCK_AI")
+            if (( ${#nodes[@]} == 0 )); then say "  ！订阅「${SUB_NAME[i]}」没有节点能进 AI 层，检查关键词" "$YELLOW"
+            else any_ai=1; say "  「${SUB_NAME[i]}」能进 AI 层的 ${#nodes[@]} 个节点：$(join_by '、' "${nodes[@]}")"; fi
         done
-        pattern=${kw:-$REGION_AI}
-        AI_PARTS+=("^$(esc_re "[${KEYS[p]}] ").*($pattern)")
-        nodes=()
-        while IFS= read -r n; do nodes+=("$n"); done < <(node_names "${SUB_FILE[i]}" | re_keep "$pattern" | re_drop "$BLOCK_AI")
-        if (( ${#nodes[@]} == 0 )); then say "  ！订阅「${SUB_NAME[i]}」没有节点能进 AI 层，检查关键词" "$YELLOW"
-        else any_ai=1; say "  「${SUB_NAME[i]}」能进 AI 层的 ${#nodes[@]} 个节点：$(join_by '、' "${nodes[@]}")"; fi
-    done
-    (( any_ai )) || die 'AI 层一个节点都没有，请换关键词重新运行。'
+        (( AI_CHAIN_ONLY || any_ai )) || die 'AI 层一个节点都没有，请换关键词重新运行。'
+    fi
 }
 
 without_adblock() {
@@ -2948,7 +2959,13 @@ build_and_validate_profiles() {
         ipv6_guard_post_rules=$'  # setup-clash-ai: ipv6-guard-begin\n  # IPv6 防泄露守卫兜底：国内 IPv6（loyal-cncidr）已放行直连，其余未命中代理/国内规则的裸公网 IPv6 一律 REJECT\n  - IP-CIDR6,::/0,REJECT,no-resolve\n  # setup-clash-ai: ipv6-guard-end\n'
     fi
 
-    ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
+    local ai_providers_block=''
+    if (( AI_CHAIN_ONLY )); then
+        [[ -n $CHAIN_NAMES_QUOTED ]] || die '--ai-keywords chain-only 需要配合链式独享落地节点（--chain-nodes）使用，否则 AI 组没有可用节点。'
+    else
+        ai_filter=$(yq "$(join_by '|' "${AI_PARTS[@]}")"); ai_exclude=$(yq "$BLOCK_AI")
+        printf -v ai_providers_block '    use: %s\n    filter: %s\n    exclude-filter: %s\n' "$use" "$ai_filter" "$ai_exclude"
+    fi
     expand_shared "$TEMPLATE"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{IPV6_ENABLED}}' "$ipv6_enabled"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{DNS_IPV6}}' "$dns_ipv6"; PROFILE_TEXT=$REPLY_STR
@@ -2957,9 +2974,8 @@ build_and_validate_profiles() {
     replace_tok "$PROFILE_TEXT" '{{PROVIDERS}}' "$prov"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{CHAIN_GROUPS}}' "$chain_groups"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{AI_PROXIES}}' "$ai_proxies"; PROFILE_TEXT=$REPLY_STR
+    replace_tok "$PROFILE_TEXT" '{{AI_PROVIDERS_BLOCK}}' "$ai_providers_block"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{USE}}' "$use"; PROFILE_TEXT=$REPLY_STR
-    replace_tok "$PROFILE_TEXT" '{{AI_FILTER}}' "$ai_filter"; PROFILE_TEXT=$REPLY_STR
-    replace_tok "$PROFILE_TEXT" '{{AI_EXCLUDE}}' "$ai_exclude"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{AD_PROXIES}}' "$ad_proxies"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{GAME_GROUP}}' "$game_group"; PROFILE_TEXT=$REPLY_STR
     replace_tok "$PROFILE_TEXT" '{{SPLIT_GROUP}}' "$split_group"; PROFILE_TEXT=$REPLY_STR

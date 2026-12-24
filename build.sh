@@ -129,9 +129,14 @@ EOF
     replace_tok "$comb_manual" '{{BUILD_COMBINED_PROVIDERS}}' "$manual_comb_prov"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{CHAIN_GROUPS}}' "$manual_chain_grp"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AI_PROXIES}}' '[REJECT]'; comb_manual=$REPLY_STR
+    local manual_ai_prov
+    IFS= read -r -d '' manual_ai_prov <<'EOF' || true
+    use: [订阅A, 订阅B]
+    filter: '新加坡|狮城|台湾|日本|韩国|美国|加拿大|英国|德国|法国|荷兰|澳大利亚|Singapore|Taiwan|Japan|Korea|United States|USA|Canada|United Kingdom|Germany|France|Netherlands|Australia'
+    exclude-filter: '香港|澳门|中国|俄罗斯|伊朗|朝鲜|Hong Kong|HongKong|Macau|China|Russia'
+EOF
+    replace_tok "$comb_manual" '{{AI_PROVIDERS_BLOCK}}' "$manual_ai_prov"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{USE}}' '[订阅A, 订阅B]'; comb_manual=$REPLY_STR
-    replace_tok "$comb_manual" '{{AI_FILTER}}' "'新加坡|狮城|台湾|日本|韩国|美国|加拿大|英国|德国|法国|荷兰|澳大利亚|Singapore|Taiwan|Japan|Korea|United States|USA|Canada|United Kingdom|Germany|France|Netherlands|Australia'"; comb_manual=$REPLY_STR
-    replace_tok "$comb_manual" '{{AI_EXCLUDE}}' "'香港|澳门|中国|俄罗斯|伊朗|朝鲜|Hong Kong|HongKong|Macau|China|Russia'"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{AD_PROXIES}}' '[PASS, REJECT]'; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{GAME_GROUP}}' "$manual_game_grp"; comb_manual=$REPLY_STR
     replace_tok "$comb_manual" '{{SPLIT_GROUP}}' ''; comb_manual=$REPLY_STR

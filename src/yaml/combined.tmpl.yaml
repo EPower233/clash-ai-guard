@@ -16,10 +16,7 @@ proxy-groups:
   - name: AI
     type: select
     proxies: {{AI_PROXIES}}
-    use: {{USE}}
-    filter: {{AI_FILTER}}
-    exclude-filter: {{AI_EXCLUDE}}
-  # 其他层：其余所有需要代理的流量。
+{{AI_PROVIDERS_BLOCK}}  # 其他层：其余所有需要代理的流量。
   - name: 其他
     type: select
     use: {{USE}}
